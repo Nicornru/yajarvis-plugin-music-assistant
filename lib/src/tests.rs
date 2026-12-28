@@ -1,0 +1,1334 @@
+use super::*;
+use axum::{
+    Json, Router,
+    http::{HeaderMap, StatusCode},
+    routing::post,
+};
+use std::sync::{Arc, Mutex};
+use tokio::net::TcpListener;
+
+async fn spawn_mock_ma(
+    handler: impl Fn(String, Value, String) -> (StatusCode, Value) + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<(String, String, Value)>>>) {
+    let log = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+    let log_cb = log.clone();
+    let handler = Arc::new(handler);
+    let app = Router::new().route(
+        "/api",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let log_cb = log_cb.clone();
+            let handler = handler.clone();
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let cmd = body["command"].as_str().unwrap_or("").to_owned();
+                let args = body["args"].clone();
+                log_cb.lock().unwrap().push((auth.clone(), cmd.clone(), args.clone()));
+                let (status, resp) = handler(cmd, args, auth);
+                (status, Json(resp))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), log)
+}
+
+#[test]
+fn url_and_uri_validation() {
+    assert_eq!(
+        normalize_ma_url("http://192.168.100.5:8095/").unwrap(),
+        "http://192.168.100.5:8095"
+    );
+    assert_eq!(
+        normalize_ma_url("https://ma.local/room@home/").unwrap(),
+        "https://ma.local/room@home"
+    );
+    assert_eq!(
+        normalize_ma_url("http://[::1]:8095/").unwrap(),
+        "http://[::1]:8095"
+    );
+    assert!(normalize_ma_url("ftp://192.168.1.2:8095").is_err());
+    assert!(normalize_ma_url("http://user:pass@192.168.1.2:8095").is_err());
+    assert!(normalize_ma_url("http://192.168.1.2:abc").is_err());
+    assert!(normalize_ma_url("http://192.168.1.2:0").is_err());
+    assert!(normalize_ma_url("http://192.168.1.2:8095?x=1").is_err());
+    assert!(is_safe_ma_uri("library://track/42"));
+    assert!(is_safe_ma_uri("spotify://track/abc123"));
+    assert!(!is_safe_ma_uri("javascript:alert(1)"));
+    assert!(!is_safe_ma_uri("file:///etc/passwd"));
+    assert!(!is_safe_ma_uri("FILE:///etc/passwd"));
+    assert!(!is_safe_ma_uri("library://track/1\nfoo"));
+    assert!(ma::is_safe_id("ma_player_1:2"));
+    assert!(!ma::is_safe_id("bad/../id"));
+    assert!(!ma::is_safe_id("bad id"));
+    assert!(!ma::is_safe_id("bad?id=1"));
+}
+
+#[test]
+fn profile_tokens_parse_lines_and_json() {
+    let m1 = parse_profile_tokens("# comment\np1=tok_one\np1e4c1374: tok_two\ninvalidline\n");
+    assert_eq!(m1.get("p1").map(String::as_str), Some("tok_one"));
+    assert_eq!(m1.get("p1e4c1374").map(String::as_str), Some("tok_two"));
+    assert_eq!(m1.len(), 2);
+
+    let m2 = parse_profile_tokens(r#"{"p1":"secret1","p2":"bad token"}"#);
+    assert_eq!(m2.get("p1").map(String::as_str), Some("secret1"));
+    assert!(!m2.contains_key("p2"));
+}
+
+#[test]
+fn token_resolution_falls_back_to_default() {
+    let mut settings = Map::new();
+    settings.insert("ma_token".into(), json!("shared_tok"));
+    settings.insert("profile_tokens".into(), json!("p_vit=vit_tok"));
+    let cfg = Config::from_settings(&settings);
+    assert_eq!(
+        cfg.token_for_profile(Some("p_vit")),
+        Some(("vit_tok".into(), true))
+    );
+    assert_eq!(
+        cfg.token_for_profile(Some("p_other")),
+        Some(("shared_tok".into(), false))
+    );
+    assert_eq!(
+        cfg.token_for_profile(None),
+        Some(("shared_tok".into(), false))
+    );
+}
+
+#[test]
+fn tools_schema_is_flat_and_avoids_core_names() {
+    let plugin = MusicAssistantPlugin::new(&Map::new());
+    let tools = plugin.tools();
+    let forbidden = [
+        "smart_home",
+        "play_music",
+        "music_control",
+        "alice_command",
+        "recall_conversation",
+        "edit_memory",
+        "switch_profile",
+        "review_current_wake",
+        "home_assistant",
+        "xiaomi_home",
+        "smart_life",
+    ];
+    assert!(tools.len() >= 10);
+    for t in &tools {
+        assert_eq!(t["type"], "function");
+        assert!(t.get("function").is_none(), "nested function key forbidden");
+        let name = t["name"].as_str().unwrap();
+        assert!(!forbidden.contains(&name), "forbidden tool name {name}");
+        assert!(t["parameters"].is_object());
+    }
+}
+
+#[tokio::test]
+async fn wave_uses_active_profile_token_and_radio_mode() {
+    let (url, log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([{"player_id": "p_room", "name": "Комната", "available": true}]),
+            "music/tracks/library_items" => json!({
+                "items": [
+                    {"uri": "library://track/1", "name": "One", "favorite": true},
+                    {"uri": "library://track/2", "name": "Ignored", "favorite": false}
+                ]
+            }),
+            "player_queues/play_media" => json!({"ok": true}),
+            _ => json!({}),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("shared"));
+    settings.insert("profile_tokens".into(), json!("p1e4c1374=vit_secret"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("wave-profile"));
+    plugin.on_event(&json!({"type": "turn", "profile": "p1e4c1374"}));
+
+    let reply = plugin.call_tool("ma_wave", &json!({})).await.unwrap();
+    assert!(reply.contains("избранному"));
+
+    let calls = log.lock().unwrap();
+    assert!(calls.iter().all(|(auth, _, _)| auth == "Bearer vit_secret"));
+    let play_call = calls.iter().find(|(_, cmd, _)| cmd == "player_queues/play_media").unwrap();
+    assert_eq!(play_call.2["radio_mode"], true);
+    assert_eq!(play_call.2["media"], json!(["library://track/1"]));
+}
+
+#[tokio::test]
+async fn personal_token_401_does_not_fallback_or_leak() {
+    let (url, log) = spawn_mock_ma(|_cmd, _args, auth| {
+        if auth == "Bearer bad_personal" {
+            return (StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
+        }
+        (StatusCode::OK, json!({"result": []}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("shared_secret"));
+    settings.insert("profile_tokens".into(), json!("p_bad=bad_personal"));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("personal-401"));
+    plugin.on_event(&json!({"profile": "p_bad"}));
+
+    let err = plugin.call_tool("ma_playlists", &json!({})).await.unwrap_err();
+    assert!(!err.contains("bad_personal"));
+    assert!(!err.contains("shared_secret"));
+    assert!(err.contains("персональный токен"));
+    assert_eq!(log.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn playlist_add_deduplicates_and_remove_uses_descending_positions() {
+    let (url, log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([{"player_id": "pl1", "name": "Зал", "available": true}]),
+            "player_queues/get_active_queue" => json!({
+                "current_item": {
+                    "media_item": {"uri": "library://track/77", "name": "Песня", "media_type": "track", "provider": "library", "item_id": "77"}
+                }
+            }),
+            "music/playlists/library_items" => json!([{"item_id": "10", "name": "Спорт"}]),
+            "music/playlists/playlist_tracks" => json!([
+                {"uri": "library://track/77", "position": 1},
+                {"uri": "library://track/99", "position": 2},
+                {"uri": "library://track/77", "position": 5}
+            ]),
+            "music/playlists/remove_playlist_tracks" => json!({"ok": true}),
+            _ => json!({}),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("playlist-add-rem"));
+
+    let add_msg = plugin
+        .call_tool("ma_playlist_add", &json!({"playlist": "Спорт"}))
+        .await
+        .unwrap();
+    assert!(add_msg.contains("уже есть"));
+
+    let rem_msg = plugin
+        .call_tool("ma_playlist_remove", &json!({"playlist": "Спорт"}))
+        .await
+        .unwrap();
+    assert!(rem_msg.contains("Убрал"));
+
+    let calls = log.lock().unwrap();
+    let rem_call = calls
+        .iter()
+        .find(|(_, cmd, _)| cmd == "music/playlists/remove_playlist_tracks")
+        .unwrap();
+    assert_eq!(rem_call.2["positions_to_remove"], json!([5, 1]));
+}
+
+#[tokio::test]
+async fn personal_token_401_on_players_reports_personal_error_and_redacts_details() {
+    let (url, _log) = spawn_mock_ma(|cmd, _args, auth| {
+        if cmd == "players/all" && auth == "Bearer secret_user_tok" {
+            return (
+                StatusCode::OK,
+                json!({"error_code": "1", "details": "denied for secret_user_tok"}),
+            );
+        }
+        (StatusCode::OK, json!({"result": []}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("shared_tok"));
+    settings.insert("profile_tokens".into(), json!("p_u=secret_user_tok"));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("redact-details"));
+    plugin.on_event(&json!({"profile": "p_u"}));
+    let err = plugin.call_tool("ma_wave", &json!({})).await.unwrap_err();
+    assert!(!err.contains("secret_user_tok"));
+    assert!(err.contains("[redacted]"));
+}
+
+#[tokio::test]
+async fn wave_falls_back_to_recent_and_settings_clamp_seed_limit() {
+    let (url, _log) = spawn_mock_ma(|cmd, args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([{"player_id": "pl1", "name": "Кухня", "available": true}]),
+            "music/tracks/library_items" if args.get("favorite") == Some(&json!(true)) => json!([]),
+            "music/tracks/library_items" => json!([{"uri": "library://track/9", "name": "Recent"}]),
+            "player_queues/play_media" => json!({"ok": true}),
+            _ => json!({}),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    settings.insert("wave_seed_limit".into(), json!(-5));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let cfg = Config::from_settings(&settings);
+    assert_eq!(cfg.wave_seed_limit, 5);
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("wave-recent"));
+    let msg = plugin.call_tool("ma_wave", &json!({})).await.unwrap();
+    assert!(msg.contains("последним трекам"));
+}
+
+#[tokio::test]
+async fn personal_token_401_on_players_reports_personal_message() {
+    let (url, _log) = spawn_mock_ma(|_cmd, _args, _auth| {
+        (StatusCode::FORBIDDEN, json!({"error": "forbidden"}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("shared_tok"));
+    settings.insert("profile_tokens".into(), json!("p_v=priv_tok"));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("personal-403"));
+    plugin.on_event(&json!({"profile": "p_v"}));
+    let err = plugin.call_tool("ma_control", &json!({"action": "pause"})).await.unwrap_err();
+    assert!(err.contains("персональный токен"));
+    assert!(!err.contains("priv_tok"));
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "yj-ma-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+fn file_mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test]
+async fn panel_select_player_prompts_and_persists_state() {
+    let dir = temp_dir("select-player");
+    let (url, _log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([
+                {"player_id": "kitchen_1", "display_name": "Кухня", "available": true},
+                {"player_id": "hall_1", "name": "Зал", "available": false}
+            ]),
+            _ => json!({}),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("shared_tok"));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, dir.clone());
+
+    let resp = plugin
+        .handle_panel_action(&json!({"action": "select-player", "step": "", "value": ""}))
+        .await
+        .unwrap();
+    let prompt = &resp["prompt"];
+    assert_eq!(prompt["step"], "pick");
+    assert_eq!(prompt["type"], "select");
+    let opts = prompt["options"].as_array().unwrap();
+    assert_eq!(opts[0]["value"], "__local__");
+    assert!(opts[0]["label"].as_str().unwrap().contains("Sendspin"));
+    assert_eq!(opts[1]["value"], "kitchen_1");
+    assert_eq!(opts[2]["value"], "hall_1");
+    assert!(opts[2]["label"].as_str().unwrap().contains("недоступен"));
+
+    let pick = plugin
+        .handle_panel_action(&json!({"action": "select-player", "step": "pick", "value": "kitchen_1"}))
+        .await
+        .unwrap();
+    assert!(pick["message"].as_str().unwrap().contains("Кухня"));
+    let state_path = dir.join("state.json");
+    let state = load_state(&state_path);
+    assert_eq!(state.selected_player_id, "kitchen_1");
+    assert_eq!(state.selected_player_name, "Кухня");
+    assert_eq!(state.player_mode, "ma_player");
+    #[cfg(unix)]
+    assert_eq!(file_mode(&state_path), 0o600);
+
+    let local = plugin
+        .handle_panel_action(&json!({"action": "select-player", "step": "pick", "value": "__local__"}))
+        .await
+        .unwrap();
+    assert!(local["message"].as_str().unwrap().contains("Sendspin"));
+    assert_eq!(load_state(&state_path).player_mode, "local_sendspin");
+
+    // resolve_player must honor saved selected_player_id from state.json
+    plugin
+        .handle_panel_action(&json!({"action": "select-player", "step": "pick", "value": "hall_1"}))
+        .await
+        .unwrap();
+    let (pid, qid) = plugin
+        .resolve_player(&url, "shared_tok", false, &plugin.current_config(), None)
+        .await
+        .unwrap();
+    assert_eq!(pid, "hall_1");
+    assert_eq!(qid, "hall_1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn panel_bind_list_unbind_and_secret_handling() {
+    let dir = temp_dir("bind-user");
+    let secret = "ma_secret_llat_value_12345";
+    let (url, log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "auth/users" => json!([
+                {"display_name": "Виталий", "username": "vitaly"},
+                {"name": "Алёна"}
+            ]),
+            _ => json!({}),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("shared_tok"));
+    settings.insert("profile_tokens".into(), json!("p_settings=old_secret"));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, dir.clone());
+    plugin.on_event(&json!({
+        "type": "dialog.speaker",
+        "profile": "p1",
+        "speaker": {"id": "p_seen", "name": "Seen", "confident": true}
+    }));
+
+    let seen_after_event = load_state(&dir.join("state.json"));
+    assert!(seen_after_event.seen_profiles.contains("p_seen"));
+
+    // Step 1: select prompt lists seen + settings + custom, with MA auth/users hint
+    let step1 = plugin
+        .handle_panel_action(&json!({"action": "bind-user", "step": "", "value": ""}))
+        .await
+        .unwrap();
+    let prompt = &step1["prompt"];
+    assert_eq!(prompt["step"], "pick-profile");
+    assert_eq!(prompt["type"], "select");
+    assert!(prompt["label"].as_str().unwrap().contains("Виталий"));
+    let values: Vec<&str> = prompt["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["value"].as_str().unwrap())
+        .collect();
+    assert!(values.contains(&"p_seen"));
+    assert!(values.contains(&"p_settings"));
+    assert!(values.contains(&"__custom__"));
+
+    // Step 2: pick __custom__ -> text prompt
+    let step2 = plugin
+        .handle_panel_action(&json!({"action": "bind-user", "step": "pick-profile", "value": "__custom__"}))
+        .await
+        .unwrap();
+    assert_eq!(step2["prompt"]["step"], "custom-profile");
+    assert_eq!(step2["prompt"]["type"], "text");
+
+    // Step 3: custom profile validation and transition to password prompt
+    let bad = plugin
+        .handle_panel_action(&json!({"action": "bind-user", "step": "custom-profile", "value": "bad/id"}))
+        .await
+        .unwrap();
+    assert!(bad.get("prompt").is_none());
+    assert!(bad["message"].as_str().unwrap().contains("Некорректный"));
+
+    let step3 = plugin
+        .handle_panel_action(&json!({"action": "bind-user", "step": "custom-profile", "value": "p_new"}))
+        .await
+        .unwrap();
+    assert_eq!(step3["prompt"]["step"], "enter-token");
+    assert_eq!(step3["prompt"]["type"], "password");
+
+    // Step 4: invalid token keeps pending and re-prompts without leaking value
+    let invalid_tok = plugin
+        .handle_panel_action(&json!({"action": "bind-user", "step": "enter-token", "value": "has space"}))
+        .await
+        .unwrap();
+    assert_eq!(invalid_tok["prompt"]["step"], "enter-token");
+    assert!(!invalid_tok.to_string().contains("has space"));
+
+    // Step 5: valid token saves to profile_tokens.json (0600), response never leaks token
+    let saved = plugin
+        .handle_panel_action(&json!({"action": "bind-user", "step": "enter-token", "value": secret}))
+        .await
+        .unwrap();
+    assert!(!saved.to_string().contains(secret));
+    assert!(saved["message"].as_str().unwrap().contains("p_new"));
+    let tokens_path = dir.join("profile_tokens.json");
+    #[cfg(unix)]
+    assert_eq!(file_mode(&tokens_path), 0o600);
+    let stored = load_profile_tokens(&tokens_path);
+    assert_eq!(stored.get("p_new").map(String::as_str), Some(secret));
+
+    // list-bindings lists profile IDs without tokens
+    let listed = plugin
+        .handle_panel_action(&json!({"action": "list-bindings", "step": "", "value": ""}))
+        .await
+        .unwrap();
+    let msg = listed["message"].as_str().unwrap();
+    assert!(msg.contains("p_new"));
+    assert!(msg.contains("p_settings"));
+    assert!(!msg.contains(secret));
+    assert!(!msg.contains("old_secret"));
+
+    // unbind-user prompts select without token values and removes from profile_tokens.json
+    let unbind_prompt = plugin
+        .handle_panel_action(&json!({"action": "unbind-user", "step": "", "value": ""}))
+        .await
+        .unwrap();
+    assert_eq!(unbind_prompt["prompt"]["step"], "pick");
+    assert_eq!(unbind_prompt["prompt"]["type"], "select");
+    assert!(!unbind_prompt.to_string().contains(secret));
+
+    let removed = plugin
+        .handle_panel_action(&json!({"action": "unbind-user", "step": "pick", "value": "p_new"}))
+        .await
+        .unwrap();
+    assert!(removed["message"].as_str().unwrap().contains("Удалил"));
+    assert!(!load_profile_tokens(&tokens_path).contains_key("p_new"));
+
+    // Settings-defined binding cannot be removed from disk; message instructs user
+    let settings_only = plugin
+        .handle_panel_action(&json!({"action": "unbind-user", "step": "pick", "value": "p_settings"}))
+        .await
+        .unwrap();
+    assert!(settings_only["message"].as_str().unwrap().contains("настройках"));
+
+    let _ = log;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn profile_tokens_file_overrides_settings_and_token_never_leaks() {
+    let dir = temp_dir("tokens-priority");
+    let file_tok = "file_secret_token_999";
+    let settings_tok = "settings_secret_token_111";
+    std::fs::write(
+        dir.join("profile_tokens.json"),
+        json!({"p_vit": file_tok, "p_file_only": "other_secret_222"}).to_string(),
+    )
+    .unwrap();
+    let (url, log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([{"player_id": "pl1", "name": "Комната", "available": true}]),
+            "music/playlists/library_items" => json!([]),
+            _ => json!({}),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("shared_tok"));
+    settings.insert(
+        "profile_tokens".into(),
+        json!(format!("p_vit={settings_tok}\np_settings_only=settings_only_tok")),
+    );
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, dir.clone());
+    plugin.on_event(&json!({"profile": "p_vit"}));
+    let _ = plugin.call_tool("ma_players", &json!({})).await.unwrap();
+    {
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.last().unwrap().0, format!("Bearer {file_tok}"));
+    }
+
+    // File-only profile works with file token
+    plugin.on_event(&json!({"profile": "p_file_only"}));
+    let _ = plugin.call_tool("ma_players", &json!({})).await.unwrap();
+    {
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.last().unwrap().0, "Bearer other_secret_222");
+    }
+
+    // Backward compatibility: settings-only profile still works
+    plugin.on_event(&json!({"profile": "p_settings_only"}));
+    let _ = plugin.call_tool("ma_players", &json!({})).await.unwrap();
+    {
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.last().unwrap().0, "Bearer settings_only_tok");
+    }
+
+    // Password prompt label must not leak any stored secret
+    plugin.on_event(&json!({"profile": "p_vit"}));
+    let step = plugin
+        .handle_panel_action(&json!({"action": "bind-user", "step": "pick-profile", "value": "p_vit"}))
+        .await
+        .unwrap();
+    let step_text = step.to_string();
+    assert!(!step_text.contains(file_tok));
+    assert!(!step_text.contains(settings_tok));
+    assert!(!step_text.contains("shared_tok"));
+    assert_eq!(step["prompt"]["step"], "enter-token");
+    assert_eq!(step["prompt"]["type"], "password");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn discovers_profiles_and_voiceprint_names_from_jarvis_root() {
+    let root = temp_dir("discover-profiles");
+    let data_dir = root.join("plugins").join("music-assistant").join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(
+        root.join("settings.json"),
+        r#"{"profiles":[{"id":"p1","name":"Джарвис"},{"id":"p2","name":"Ученый"}],"gemini_key":"secret"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("voiceprints.json"),
+        r#"[{"id":"v1","name":"Виталий","profile_id":"p2","embeddings":[[0.1,0.2]]}]"#,
+    )
+    .unwrap();
+    let found = storage::discover_jarvis_profiles(&data_dir);
+    assert_eq!(found.get("p1").map(String::as_str), Some("Джарвис (p1)"));
+    assert_eq!(
+        found.get("p2").map(String::as_str),
+        Some("Виталий — Ученый (p2)")
+    );
+    assert!(!found.values().any(|v| v.contains("secret")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn speaker_event_switches_token_and_bind_lists_voiceprint_people() {
+    let root = temp_dir("speaker-event");
+    let data_dir = root.join("plugins").join("music-assistant").join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(
+        root.join("voiceprints.json"),
+        r#"[{"id":"vp001a2b","name":"Виталий","profile_id":"","embeddings":[[0.1]]}]"#,
+    )
+    .unwrap();
+    let (url, log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "music/playlists/library_items" => json!([]),
+            "auth/users" => json!([]),
+            _ => json!([]),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("shared_tok"));
+    settings.insert("profile_tokens".into(), json!("vp001a2b=vit_tok"));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, data_dir);
+
+    // bind-user must list biometry person "Виталий" (value = voiceprint id), NOT assistant personas.
+    let step = plugin
+        .handle_panel_action(&json!({"action": "bind-user", "step": "", "value": ""}))
+        .await
+        .unwrap();
+    let opts = step["prompt"]["options"].as_array().unwrap();
+    assert!(opts.iter().any(|o| o["value"] == "vp001a2b" && o["label"].as_str().unwrap().contains("Виталий")));
+
+    // Confident speaker event switches token even when assistant profile stays p1.
+    plugin.on_event(&json!({
+        "type": "dialog.speaker",
+        "profile": "p1",
+        "speaker": {"id": "vp001a2b", "name": "Виталий", "confident": true, "score": 0.78}
+    }));
+    let _ = plugin.call_tool("ma_playlists", &json!({})).await.unwrap();
+    assert_eq!(log.lock().unwrap().last().unwrap().0, "Bearer vit_tok");
+
+    // Unconfident / null speaker resets back to shared token so personal token never leaks across users.
+    plugin.on_event(&json!({
+        "type": "dialog.speaker",
+        "profile": "p1",
+        "speaker": {"id": "vp001a2b", "name": "Виталий", "confident": false, "score": 0.50}
+    }));
+    let _ = plugin.call_tool("ma_playlists", &json!({})).await.unwrap();
+    assert_eq!(log.lock().unwrap().last().unwrap().0, "Bearer shared_tok");
+
+    // dialog.ended also clears active speaker.
+    plugin.on_event(&json!({
+        "type": "dialog.speaker",
+        "profile": "p1",
+        "speaker": {"id": "vp001a2b", "name": "Виталий", "confident": true, "score": 0.80}
+    }));
+    plugin.on_event(&json!({"type": "dialog.ended", "profile": "p1"}));
+    assert_eq!(plugin.active_speaker_id(), None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn playlists_put_user_playlists_first_and_fallback_to_system() {
+    let (url, _log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "music/playlists/library_items" => json!([
+                {"item_id": "1", "name": "500 Random tracks (from library)"},
+                {"item_id": "2", "name": "All favorited tracks"},
+                {"item_id": "3", "name": "Спорт"},
+                {"item_id": "4", "name": "Infinite Mix (favorites)"},
+                {"item_id": "5", "name": "Дорога"}
+            ]),
+            _ => json!([]),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("playlists-user"));
+    let reply = plugin.call_tool("ma_playlists", &json!({})).await.unwrap();
+    assert!(reply.contains("Спорт"));
+    assert!(reply.contains("Дорога"));
+    assert!(!reply.contains("500 Random tracks"));
+    assert!(!reply.contains("All favorited tracks"));
+    assert!(!reply.contains("Infinite Mix"));
+    // User playlists come before any system ones (system ones are filtered out)
+    assert!(reply.find("Спорт").unwrap() < reply.find("Дорога").unwrap());
+
+    // When only system playlists exist, show them as fallback
+    let (url2, _log2) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "music/playlists/library_items" => json!([
+                {"item_id": "1", "name": "500 Random tracks (from library)"},
+                {"item_id": "2", "name": "All favorited tracks"},
+                {"item_id": "3", "name": "Random Artist (from library)"}
+            ]),
+            _ => json!([]),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings2 = Map::new();
+    settings2.insert("ma_url".into(), json!(url2));
+    settings2.insert("ma_token".into(), json!("tok"));
+    let plugin2 = MusicAssistantPlugin::new_with_data_dir(&settings2, temp_dir("playlists-sys"));
+    let reply2 = plugin2.call_tool("ma_playlists", &json!({})).await.unwrap();
+    assert!(reply2.contains("системные") || reply2.contains("500 Random tracks"));
+    assert!(reply2.contains("Random Artist (from library)"));
+}
+
+#[tokio::test]
+async fn wave_prefers_my_wave_playlist_when_present() {
+    let (url, log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([{"player_id": "p1", "name": "Кухня", "available": true}]),
+            "music/playlists/library_items" => json!([
+                {"item_id": "1", "name": "Infinite Mix (library)", "uri": "library://playlist/1"},
+                {"item_id": "2", "name": "my wave", "uri": "library://playlist/2"}
+            ]),
+            "player_queues/play_media" => json!({"ok": true}),
+            _ => json!([]),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("wave-my-wave"));
+    let msg = plugin.call_tool("ma_wave", &json!({})).await.unwrap();
+    assert!(msg.contains("my wave"));
+    let calls = log.lock().unwrap();
+    let play_call = calls.iter().find(|(_, cmd, _)| cmd == "player_queues/play_media").unwrap();
+    assert_eq!(play_call.2["media"], json!(["library://playlist/2"]));
+    assert_eq!(play_call.2["radio_mode"], false);
+}
+
+
+
+#[test]
+fn sendspin_url_derivation_and_validation() {
+    assert_eq!(
+        sendspin::derive_sendspin_url("https://ma.example.org", "").unwrap(),
+        "wss://ma.example.org/sendspin"
+    );
+    assert_eq!(
+        sendspin::derive_sendspin_url("https://ma.example.org:8443/some/path", "").unwrap(),
+        "wss://ma.example.org:8443/sendspin"
+    );
+    assert_eq!(
+        sendspin::derive_sendspin_url("http://192.168.100.5:8095/", "").unwrap(),
+        "ws://192.168.100.5:8095/sendspin"
+    );
+    assert_eq!(
+        sendspin::derive_sendspin_url("http://192.168.100.5:8095", "wss://custom.example/ws/sendspin")
+            .unwrap(),
+        "wss://custom.example/ws/sendspin"
+    );
+    assert_eq!(
+        sendspin::derive_sendspin_url("http://192.168.100.5:8095", "ws://127.0.0.1:9000/sendspin/").unwrap(),
+        "ws://127.0.0.1:9000/sendspin"
+    );
+    assert!(sendspin::derive_sendspin_url("http://192.168.100.5:8095", "http://bad/sendspin").is_err());
+    assert!(sendspin::derive_sendspin_url("http://192.168.100.5:8095", "wss://user:pass@host/sendspin").is_err());
+    assert!(sendspin::derive_sendspin_url("http://192.168.100.5:8095", "ws://host/sendspin\nx").is_err());
+    assert!(sendspin::derive_sendspin_url("ftp://bad.host", "").is_err());
+}
+
+#[test]
+fn sendspin_parse_audio_chunk() {
+    let ts: i64 = 0x0102_0304_0506_0708;
+    let mut frame = vec![4u8];
+    frame.extend_from_slice(&ts.to_be_bytes());
+    frame.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let (parsed_ts, pcm) = sendspin::parse_audio_chunk(&frame).unwrap();
+    assert_eq!(parsed_ts, ts);
+    assert_eq!(pcm, &[1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // Wrong message type
+    let mut bad_type = frame.clone();
+    bad_type[0] = 3;
+    assert!(sendspin::parse_audio_chunk(&bad_type).is_none());
+
+    // Too short
+    assert!(sendspin::parse_audio_chunk(&[4, 0, 0]).is_none());
+}
+
+#[test]
+fn sendspin_scale_pcm16_le_cases() {
+    let sample = |v: i16| v.to_le_bytes().to_vec();
+
+    // gain = 0 -> silence
+    let mut pcm = [sample(12345), sample(-12345)].concat();
+    sendspin::scale_pcm16_le(&mut pcm, 0.0);
+    assert_eq!(pcm, vec![0, 0, 0, 0]);
+
+    // gain = 0.5
+    let mut pcm = [sample(1000), sample(-1000)].concat();
+    sendspin::scale_pcm16_le(&mut pcm, 0.5);
+    let s0 = i16::from_le_bytes([pcm[0], pcm[1]]);
+    let s1 = i16::from_le_bytes([pcm[2], pcm[3]]);
+    assert_eq!(s0, 500);
+    assert_eq!(s1, -500);
+
+    // gain > 1 clamps to i16::MAX / i16::MIN
+    let mut pcm = [sample(i16::MAX), sample(i16::MIN), sample(20000)].concat();
+    sendspin::scale_pcm16_le(&mut pcm, 2.0);
+    let a = i16::from_le_bytes([pcm[0], pcm[1]]);
+    let b = i16::from_le_bytes([pcm[2], pcm[3]]);
+    let c = i16::from_le_bytes([pcm[4], pcm[5]]);
+    assert_eq!(a, i16::MAX);
+    assert_eq!(b, i16::MIN);
+    assert_eq!(c, i16::MAX);
+
+    // odd trailing byte is left untouched and does not panic
+    let mut pcm = [sample(1000), vec![0xAB]].concat();
+    sendspin::scale_pcm16_le(&mut pcm, 0.5);
+    assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 500);
+    assert_eq!(pcm[2], 0xAB);
+}
+
+#[tokio::test]
+async fn sendspin_mock_ws_hello_stream_chunks_and_end() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{Arc, Mutex};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let hello_seen = Arc::new(Mutex::new(false));
+    let state_seen = Arc::new(Mutex::new(false));
+    let hello_seen_c = hello_seen.clone();
+    let state_seen_c = state_seen.clone();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut write, mut read) = ws.split();
+
+        // Receive client/hello
+        let first = read.next().await.unwrap().unwrap();
+        let first_json: Value =
+            serde_json::from_str(first.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(first_json["type"], "client/hello");
+        assert_eq!(first_json["payload"]["supported_roles"], json!(["player@v1"]));
+        assert_eq!(first_json["payload"]["player@v1_support"]["buffer_capacity"], 1048576);
+        *hello_seen_c.lock().unwrap() = true;
+
+        // Send server/hello
+        write
+            .send(Message::text(
+                json!({
+                    "type": "server/hello",
+                    "payload": {"server_id": "mock-srv", "active_roles": ["player@v1"]}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+        // Receive client/state
+        let second = read.next().await.unwrap().unwrap();
+        let second_json: Value =
+            serde_json::from_str(second.into_text().unwrap().as_str()).unwrap();
+        assert_eq!(second_json["type"], "client/state");
+        assert_eq!(second_json["payload"]["available"], true);
+        assert_eq!(second_json["payload"]["player"]["volume"], 100);
+        assert_eq!(second_json["payload"]["player"]["muted"], false);
+        *state_seen_c.lock().unwrap() = true;
+
+        // Send stream/start
+        write
+            .send(Message::text(
+                json!({
+                    "type": "stream/start",
+                    "payload": {"player": {"codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16}}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+        // Send binary AUDIO_CHUNK larger than 23040 bytes to exercise splitting (30000 bytes raw PCM)
+        let mut frame = vec![4u8];
+        frame.extend_from_slice(&1_700_000_000_000_000i64.to_be_bytes());
+        frame.extend_from_slice(&vec![0x11u8; 30_000]);
+        write.send(Message::binary(frame)).await.unwrap();
+
+        // Give client a moment to process chunks, then send stream/end
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        write
+            .send(Message::text(
+                json!({
+                    "type": "stream/end",
+                    "payload": {}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    });
+
+    let pcm_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let state_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let pcm_calls_c = pcm_calls.clone();
+    let state_calls_c = state_calls.clone();
+
+    struct RecordingSink {
+        pcm: Arc<Mutex<Vec<Value>>>,
+        state: Arc<Mutex<Vec<Value>>>,
+    }
+    impl sendspin::HostSink for RecordingSink {
+        fn call(
+            &self,
+            method: &'static str,
+            params: Value,
+            _timeout: std::time::Duration,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Value, String>> + Send>,
+        > {
+            let pcm = self.pcm.clone();
+            let state = self.state.clone();
+            Box::pin(async move {
+                match method {
+                    "music.pcm" => {
+                        pcm.lock().unwrap().push(params.clone());
+                        if params.get("pcm").and_then(Value::as_str) == Some("") {
+                            return Ok(json!({"active": false, "paced": true, "pcm": ""}));
+                        }
+                        return Ok(json!({"active": true, "paced": true, "pcm": params["pcm"]}));
+                    }
+                    "music.state" => {
+                        state.lock().unwrap().push(params);
+                        return Ok(Value::Null);
+                    }
+                    _ => {}
+                }
+                Ok(Value::Null)
+            })
+        }
+    }
+
+    let sink = Arc::new(RecordingSink {
+        pcm: pcm_calls_c,
+        state: state_calls_c,
+    });
+    let mut settings = Map::new();
+    settings.insert("enabled".into(), json!(true));
+    settings.insert("sendspin_enabled".into(), json!(true));
+    settings.insert(
+        "sendspin_url".into(),
+        json!(format!("ws://{addr}/sendspin")),
+    );
+    let plugin = MusicAssistantPlugin::new_with_data_dir_and_host(
+        &settings,
+        temp_dir("sendspin-ws"),
+        sink,
+    );
+
+    // Wait until stream/end's empty pcm call arrives (timeout 3s)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let has_end = pcm_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|v| v.get("pcm").and_then(Value::as_str) == Some(""));
+        if has_end || std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    plugin.stop();
+    let _ = server_task.await;
+
+    assert!(*hello_seen.lock().unwrap());
+    assert!(*state_seen.lock().unwrap());
+
+    let calls = pcm_calls.lock().unwrap();
+    // 2 data chunks (23040 + 6960) + 1 empty flush on stream/end
+    assert_eq!(calls.len(), 3, "got calls: {calls:?}");
+    assert_eq!(calls[0]["first"], true);
+    assert_eq!(calls[1]["first"], false);
+    assert_eq!(calls[2]["first"], true);
+    assert_eq!(calls[2]["pcm"], "");
+
+    for c in calls.iter() {
+        let b64 = c["pcm"].as_str().unwrap();
+        assert!(
+            b64.len() <= sendspin::MAX_PCM_BASE64_CHARS,
+            "chunk base64 too big: {}",
+            b64.len()
+        );
+    }
+    assert_eq!(calls[0]["pcm"].as_str().unwrap().len(), 30_720);
+    // stream/start and stream/end should have pushed valid YaJarvis Remote music.state
+    let st = state_calls.lock().unwrap();
+    assert!(st.iter().any(|v| v["playing"] == true && v["active"] == true));
+    assert!(st.iter().any(|v| v["playing"] == false && v["active"] == false));
+}
+
+#[tokio::test]
+async fn resolve_player_when_local_sendspin_selects_sendspin_client_id() {
+    let dir = temp_dir("local-sendspin");
+    let (url, _log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([]),
+            _ => json!({}),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("shared_tok"));
+    settings.insert("sendspin_enabled".into(), json!(true));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, dir.clone());
+
+    plugin
+        .update_state(|st| {
+            st.selected_player_id = storage::LOCAL_SENDSPIN_ID.to_owned();
+            st.selected_player_name = "Эта колонка (Sendspin)".to_owned();
+            st.player_mode = storage::MODE_LOCAL_SENDSPIN.to_owned();
+        })
+        .unwrap();
+
+    let expected_id = plugin.sendspin_client_id().to_owned();
+    assert!(expected_id.starts_with("yajarvis-"));
+    assert_eq!(expected_id.len(), "yajarvis-".len() + 8);
+
+    // Not yet registered in MA -> clear error instead of sending bogus queue_id (HTTP 404).
+    let err = plugin
+        .resolve_player(&url, "shared_tok", false, &plugin.current_config(), None)
+        .await
+        .unwrap_err();
+    assert!(err.contains(&expected_id));
+    assert!(err.contains("не подключён"));
+
+    // Registered in MA 2.11+ under an opaque player_id with uuid/protocol_id matching client_id.
+    let expected_id_clone = expected_id.clone();
+    let (url2, _log2) = spawn_mock_ma(move |cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([{
+                "player_id": "pl765f664b23a0",
+                "provider": "sendspin",
+                "name": format!("YaJarvis ({expected_id_clone})"),
+                "display_name": format!("YaJarvis ({expected_id_clone})"),
+                "available": true,
+                "active_source": "pl765f664b23a0",
+                "device_info": { "identifiers": { "uuid": expected_id_clone } },
+                "legacy_ids": [],
+                "protocols": [{
+                    "protocol_id": expected_id_clone,
+                    "domain": "sendspin",
+                    "role": "native",
+                    "available": true
+                }]
+            }]),
+            _ => json!({}),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let (pid, qid) = plugin
+        .resolve_player(&url2, "shared_tok", false, &plugin.current_config(), None)
+        .await
+        .unwrap();
+    assert_eq!(pid, "pl765f664b23a0");
+    assert_eq!(qid, "pl765f664b23a0");
+
+    // Explicit request with client_id also resolves to the MA opaque player_id.
+    let (pid2, qid2) = plugin
+        .resolve_player(
+            &url2,
+            "shared_tok",
+            false,
+            &plugin.current_config(),
+            Some(&expected_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pid2, "pl765f664b23a0");
+    assert_eq!(qid2, "pl765f664b23a0");
+
+    plugin.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn music_rpc_play_generic_query_routes_to_wave() {
+    let dir = temp_dir("rpc-generic-play");
+    let (url, log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([{
+                "player_id": "pl_room",
+                "provider": "sendspin",
+                "available": true,
+                "active_source": "pl_room",
+                "name": "YaJarvis (yajarvis-00000001)"
+            }]),
+            "music/playlists/library_items" => json!([
+                {"item_id": "2", "name": "My Wave", "uri": "library://playlist/2"}
+            ]),
+            "player_queues/play_media" => json!({"ok": true}),
+            _ => json!([]),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("shared_tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, dir.clone());
+    plugin
+        .update_state(|st| {
+            st.selected_player_id = "pl_room".to_owned();
+            st.player_mode = storage::MODE_MA_PLAYER.to_owned();
+        })
+        .unwrap();
+
+    let resp = plugin
+        .handle_music_rpc(&json!({"op": "play", "args": {"query": "музыка"}}))
+        .await
+        .unwrap();
+    assert!(resp["value"].as_str().unwrap().contains("My Wave"));
+    let calls = log.lock().unwrap();
+    assert!(!calls.iter().any(|(_, cmd, _)| cmd == "music/search"));
+    let play_call = calls
+        .iter()
+        .find(|(_, cmd, _)| cmd == "player_queues/play_media")
+        .unwrap();
+    assert_eq!(play_call.2["queue_id"], "pl_room");
+    assert_eq!(play_call.2["media"], json!(["library://playlist/2"]));
+    plugin.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ma_client_http_404_includes_redacted_details() {
+    let (url, _log) = spawn_mock_ma(|_cmd, _args, _auth| {
+        (
+            StatusCode::NOT_FOUND,
+            json!({"error_code": 10, "details": "The player is not available for secret_tok_xyz."}),
+        )
+    })
+    .await;
+    let client = MaClient::new();
+    let err = client
+        .call(&url, "secret_tok_xyz", "player_queues/play_media", json!({}))
+        .await
+        .unwrap_err();
+    let msg = err.message_ru();
+    assert!(msg.contains("HTTP 404"));
+    assert!(msg.contains("The player is not available"));
+    assert!(!msg.contains("secret_tok_xyz"));
+    assert!(msg.contains("[redacted]"));
+}
+
+#[tokio::test]
+async fn ma_client_per_request_timeout_overrides_default_for_play_media() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/api",
+        post(|| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            (StatusCode::OK, Json(json!({"result": {"ok": true}})))
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let url = format!("http://{addr}");
+    let client = MaClient::new();
+    let err = client
+        .call_with_timeout(
+            &url,
+            "tok",
+            "player_queues/play_media",
+            json!({}),
+            std::time::Duration::from_millis(30),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message_ru().contains("таймаут"));
+    let ok = client
+        .call_with_timeout(
+            &url,
+            "tok",
+            "player_queues/play_media",
+            json!({}),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok["ok"], true);
+}
+
+#[test]
+fn generic_music_query_normalizes_and_excludes_empty() {
+    assert!(!is_generic_music_query(""));
+    assert!(!is_generic_music_query("   "));
+    assert!(is_generic_music_query("музыка"));
+    assert!(is_generic_music_query("Включи  музыку!"));
+    assert!(is_generic_music_query("что-нибудь"));
+    assert!(is_generic_music_query("чтонибудь"));
+    assert!(is_generic_music_query("Play some music."));
+    assert!(!is_generic_music_query("Король и Шут"));
+}
+
+#[tokio::test]
+async fn music_rpc_snapshot_wraps_value_and_extracts_track_metadata() {
+    let dir = temp_dir("rpc-snapshot-meta");
+    let (url, _log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([{
+                "player_id": "pl_room",
+                "provider": "sendspin",
+                "available": true,
+                "active_source": "pl_room",
+                "name": "YaJarvis (yajarvis-00000002)"
+            }]),
+            "player_queues/get_active_queue" => json!({
+                "queue_id": "pl_room",
+                "state": "playing",
+                "elapsed_time": 52.5,
+                "current_item": {
+                    "queue_item_id": "qi1",
+                    "name": "Ленинград - Масштаб",
+                    "duration": 170.0,
+                    "image": {
+                        "path": "https://music-avatars.example/cover.jpg",
+                        "proxy_id": "abc123"
+                    },
+                    "media_item": {
+                        "uri": "yandex_music://track/64329436",
+                        "name": "Масштаб",
+                        "duration": 170.0,
+                        "artists": [{"name": "Ленинград"}]
+                    }
+                }
+            }),
+            _ => json!([]),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("shared_tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, dir.clone());
+    plugin
+        .update_state(|st| {
+            st.selected_player_id = "pl_room".to_owned();
+            st.player_mode = storage::MODE_MA_PLAYER.to_owned();
+        })
+        .unwrap();
+
+    let resp = plugin
+        .handle_music_rpc(&json!({"op": "snapshot", "args": null}))
+        .await
+        .unwrap();
+    let val = &resp["value"];
+    assert_eq!(val["source"], "music-assistant");
+    assert_eq!(val["playing"], true);
+    assert_eq!(val["paused"], false);
+    assert_eq!(val["pos"], 52.5);
+    assert_eq!(val["dur"], 170.0);
+    assert_eq!(val["cover"], "https://music-avatars.example/cover.jpg");
+    assert_eq!(val["track"]["Title"], "Масштаб");
+    assert_eq!(val["track"]["Author"], "Ленинград");
+    assert_eq!(val["track"]["ID"], "yandex_music://track/64329436");
+    assert_eq!(val["track"]["Art"], "https://music-avatars.example/cover.jpg");
+    assert_eq!(resp["state"]["active"], true);
+    assert_eq!(resp["state"]["playing"], true);
+    assert_eq!(resp["state"]["cur"]["Title"], "Масштаб");
+    assert_eq!(resp["state"]["cur"]["Author"], "Ленинград");
+    assert_eq!(resp["state"]["status"], "Ленинград — Масштаб");
+    plugin.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plugin_json_v0_3_0_manifest_checks() {
+    let raw = include_str!("../../plugin.json");
+    let manifest: Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(manifest["version"], "0.3.0");
+    assert_eq!(manifest["min_core"], "0.11.3");
+
+    let provides: Vec<&str> = manifest["provides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(provides.contains(&"music"));
+
+    let permissions: Vec<&str> = manifest["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(permissions.contains(&"music.pcm"));
+
+    let settings = manifest["settings"].as_array().unwrap();
+    let keys: Vec<&str> = settings
+        .iter()
+        .map(|s| s["key"].as_str().unwrap())
+        .collect();
+    assert!(!keys.contains(&"default_player_id"));
+    assert!(!keys.contains(&"profile_tokens"));
+    assert!(keys.contains(&"sendspin_enabled"));
+    assert!(keys.contains(&"sendspin_url"));
+}

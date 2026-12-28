@@ -1,0 +1,68 @@
+{
+  "id": "music-assistant",
+  "name": "Music Assistant",
+  "version": "0.3.0",
+  "description": "Управление Music Assistant 2.11+: плееры, поиск, плейлисты библиотеки MA, избранное, радио-волна по профилю голоса и прямое воспроизведение звука на колонку через Sendspin.",
+  "author": "xpoh697",
+  "homepage": "https://github.com/xpoh697/yajarvis-plugin-music-assistant",
+  "kind": "rust",
+  "main": "plugin",
+  "arch": "arm64",
+  "api": 2,
+  "min_core": "0.11.3",
+  "category": "media",
+  "icon": "music",
+  "provides": ["tools", "commands", "events", "music"],
+  "permissions": ["tools", "commands", "events", "music.pcm"],
+  "actions": [
+    { "id": "select-player", "label": "Выбрать плеер по умолчанию" },
+    { "id": "bind-user", "label": "Привязать пользователя к MA" },
+    { "id": "list-bindings", "label": "Показать привязки пользователей" },
+    { "id": "unbind-user", "label": "Удалить привязку пользователя" }
+  ],
+  "settings": [
+    {
+      "key": "enabled",
+      "label": "Включить плагин",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "ma_url",
+      "label": "Адрес Music Assistant",
+      "type": "text",
+      "hint": "Например: http://192.168.100.5:8095",
+      "default": "",
+      "required": true
+    },
+    {
+      "key": "ma_token",
+      "label": "Общий токен MA (LLAT, профиль «Дом»)",
+      "type": "password",
+      "hint": "Используется, если для говорящего профиля нет отдельного токена.",
+      "default": "",
+      "required": true
+    },
+    {
+      "key": "sendspin_enabled",
+      "label": "Воспроизводить на этой колонке (Sendspin)",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "sendspin_url",
+      "label": "Адрес Sendspin (необязательно)",
+      "type": "text",
+      "hint": "Если пусто — автоматически ws(s)://<хост ma_url>/sendspin",
+      "default": ""
+    },
+    {
+      "key": "wave_seed_limit",
+      "label": "Сколько избранных треков брать для волны",
+      "type": "number",
+      "min": 5,
+      "max": 100,
+      "default": 50
+    }
+  ]
+}
