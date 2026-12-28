@@ -87,7 +87,7 @@ Sendspin **не требует mDNS**. Если колонка и Music Assistan
 - `ma_play` — поиск и запуск (`radio_mode: true` разворачивается в нативный `radio_playlist://playlist/<seed-uri>` для MA 2.11+).
 - `ma_control` — `pause`, `resume`, `stop`, `next`, `prev`, `volume_up`, `volume_down`, `volume_set`.
 - `ma_playlists`, `ma_playlist_add`, `ma_playlist_remove` — раздельные плейлисты в библиотеке MA текущего пользователя (пользовательские выводятся раньше системных).
-- `ma_like`, `ma_unlike`, `ma_dislike` — избранное и дизлайки MA текущего пользователя (`ma_like` / `ma_dislike` используют `music/favorites/set_item` с `favorite: true`/`false`; при дизлайке по умолчанию переключает на следующий трек).
+- `ma_like`, `ma_dislike` — избранное и дизлайки MA текущего пользователя (`music/favorites/set_item` с `favorite: true`/`false`; при дизлайке по умолчанию переключает на следующий трек; снятие лайка доступно через сердечко в виджете «Плеер»).
 - `ma_wave` — аналог «Моей волны» (личный плейлист `My Wave` / `Infinite Mix (favorites)` либо `radio_playlist://playlist/<seed-uri>` по избранному / последним трекам; для персональных токенов общий виртуальный плейлист `My Wave` Яндекс Музыки пропускается).
 
 ## Быстрые команды (`commands`)

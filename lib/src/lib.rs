@@ -451,19 +451,8 @@ impl MusicAssistantPlugin {
             }),
             json!({
                 "type": "function",
-                "name": "ma_unlike",
-                "description": "Убрать текущий играющий трек из избранного Music Assistant для текущего пользователя.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "player_id": { "type": "string" }
-                    }
-                }
-            }),
-            json!({
-                "type": "function",
                 "name": "ma_dislike",
-                "description": "Поставить дизлайк текущему играющему треку в Music Assistant для текущего пользователя и переключить на следующий.",
+                "description": "Поставить дизлайк («дизлайк», «не нравится», «убери это», «больше не включай») текущему играющему треку в Music Assistant для текущего пользователя и переключить на следующий.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -930,6 +919,16 @@ impl MusicAssistantPlugin {
 
     pub async fn handle_command(&self, raw_text: &str) -> Option<String> {
         let text = raw_text.trim().to_lowercase().replace('ё', "е");
+        // Handle garbled wake word prefixes like "жариш дизлайк".
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if (words.len() == 1 && words[0].trim_matches(|c: char| !c.is_alphanumeric()) == "дизлайк")
+            || (words.len() == 2 && words[1].trim_matches(|c: char| !c.is_alphanumeric()) == "дизлайк")
+        {
+            return Some(match self.tool_dislike(&json!({})).await {
+                Ok(s) => s,
+                Err(e) => e,
+            });
+        }
         let action = match text.as_str() {
             "ма волна" | "включи волну в music assistant" | "моя волна в ма" => {
                 return Some(match self.tool_wave(&json!({})).await {
@@ -1348,7 +1347,6 @@ impl MusicAssistantPlugin {
             "ma_playlist_add" => self.tool_playlist_add(args).await,
             "ma_playlist_remove" => self.tool_playlist_remove(args).await,
             "ma_like" => self.tool_like(args).await,
-            "ma_unlike" => self.tool_unlike(args).await,
             "ma_dislike" => self.tool_dislike(args).await,
             "ma_wave" => self.tool_wave(args).await,
             _ => Err(format!("Неизвестный инструмент: {name}")),
@@ -1860,30 +1858,6 @@ impl MusicAssistantPlugin {
             return Ok(format!("Поставил дизлайк «{title}» и переключил дальше."));
         }
         Ok(format!("Поставил дизлайк «{title}»."))
-    }
-
-    async fn tool_unlike(&self, args: &Value) -> Result<String, String> {
-        let (ma_url, token, is_personal, cfg) = self.resolve_auth()?;
-        let (player_id, _) = self
-            .resolve_player(
-                &ma_url,
-                &token,
-                is_personal,
-                &cfg,
-                args.get("player_id").and_then(Value::as_str),
-            )
-            .await?;
-        let (_, title, media_type, lib_id) = self
-            .current_track(&ma_url, &token, is_personal, &player_id)
-            .await?;
-        let Some(id) = lib_id else {
-            return Err("Этот трек не найден в библиотеке избранного Music Assistant.".into());
-        };
-        self.client
-            .remove_favorite(&ma_url, &token, &media_type, &id)
-            .await
-            .map_err(|e| map_auth_error(e, is_personal))?;
-        Ok(format!("Убрал «{title}» из избранного."))
     }
 
     async fn tool_wave(&self, args: &Value) -> Result<String, String> {

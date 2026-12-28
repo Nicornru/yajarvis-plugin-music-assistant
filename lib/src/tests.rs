@@ -289,6 +289,9 @@ async fn like_and_dislike_use_set_item_and_dislike_skips_next() {
     let dislike_plain = plugin.handle_command("поставь дизлайк").await.unwrap();
     assert!(dislike_plain.contains("дизлайк"));
     assert!(dislike_plain.contains("дальше"));
+    let dislike_garbled = plugin.handle_command("жариш дизлайк").await.unwrap();
+    assert!(dislike_garbled.contains("дизлайк"));
+    assert!(dislike_garbled.contains("дальше"));
     {
         let calls = log.lock().unwrap();
         let fav = calls
