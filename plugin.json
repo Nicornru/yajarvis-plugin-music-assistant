@@ -31,7 +31,7 @@
       "key": "ma_url",
       "label": "Адрес Music Assistant",
       "type": "text",
-      "hint": "Например: http://192.168.100.5:8095",
+      "hint": "Например: http://192.0.2.10:8095",
       "default": "",
       "required": true
     },

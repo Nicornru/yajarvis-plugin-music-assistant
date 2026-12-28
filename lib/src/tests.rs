@@ -43,8 +43,8 @@ async fn spawn_mock_ma(
 #[test]
 fn url_and_uri_validation() {
     assert_eq!(
-        normalize_ma_url("http://192.168.100.5:8095/").unwrap(),
-        "http://192.168.100.5:8095"
+        normalize_ma_url("http://192.0.2.10:8095/").unwrap(),
+        "http://192.0.2.10:8095"
     );
     assert_eq!(
         normalize_ma_url("https://ma.local/room@home/").unwrap(),
@@ -394,8 +394,8 @@ async fn panel_bind_list_unbind_and_secret_handling() {
     let (url, log) = spawn_mock_ma(|cmd, _args, _auth| {
         let result = match cmd.as_str() {
             "auth/users" => json!([
-                {"display_name": "Виталий", "username": "vitaly"},
-                {"name": "Алёна"}
+                {"display_name": "Пользователь 1", "username": "user1"},
+                {"name": "Пользователь 2"}
             ]),
             _ => json!({}),
         };
@@ -424,7 +424,7 @@ async fn panel_bind_list_unbind_and_secret_handling() {
     let prompt = &step1["prompt"];
     assert_eq!(prompt["step"], "pick-profile");
     assert_eq!(prompt["type"], "select");
-    assert!(prompt["label"].as_str().unwrap().contains("Виталий"));
+    assert!(prompt["label"].as_str().unwrap().contains("Пользователь 1"));
     let values: Vec<&str> = prompt["options"]
         .as_array()
         .unwrap()
@@ -595,14 +595,14 @@ fn discovers_profiles_and_voiceprint_names_from_jarvis_root() {
     .unwrap();
     std::fs::write(
         root.join("voiceprints.json"),
-        r#"[{"id":"v1","name":"Виталий","profile_id":"p2","embeddings":[[0.1,0.2]]}]"#,
+        r#"[{"id":"v1","name":"Пользователь 1","profile_id":"p2","embeddings":[[0.1,0.2]]}]"#,
     )
     .unwrap();
     let found = storage::discover_jarvis_profiles(&data_dir);
     assert_eq!(found.get("p1").map(String::as_str), Some("Джарвис (p1)"));
     assert_eq!(
         found.get("p2").map(String::as_str),
-        Some("Виталий — Ученый (p2)")
+        Some("Пользователь 1 — Ученый (p2)")
     );
     assert!(!found.values().any(|v| v.contains("secret")));
     let _ = std::fs::remove_dir_all(&root);
@@ -615,7 +615,7 @@ async fn speaker_event_switches_token_and_bind_lists_voiceprint_people() {
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::write(
         root.join("voiceprints.json"),
-        r#"[{"id":"vp001a2b","name":"Виталий","profile_id":"","embeddings":[[0.1]]}]"#,
+        r#"[{"id":"vp001a2b","name":"Пользователь 1","profile_id":"","embeddings":[[0.1]]}]"#,
     )
     .unwrap();
     let (url, log) = spawn_mock_ma(|cmd, _args, _auth| {
@@ -633,19 +633,19 @@ async fn speaker_event_switches_token_and_bind_lists_voiceprint_people() {
     settings.insert("profile_tokens".into(), json!("vp001a2b=vit_tok"));
     let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, data_dir);
 
-    // bind-user must list biometry person "Виталий" (value = voiceprint id), NOT assistant personas.
+    // bind-user must list biometry person "Пользователь 1" (value = voiceprint id), NOT assistant personas.
     let step = plugin
         .handle_panel_action(&json!({"action": "bind-user", "step": "", "value": ""}))
         .await
         .unwrap();
     let opts = step["prompt"]["options"].as_array().unwrap();
-    assert!(opts.iter().any(|o| o["value"] == "vp001a2b" && o["label"].as_str().unwrap().contains("Виталий")));
+    assert!(opts.iter().any(|o| o["value"] == "vp001a2b" && o["label"].as_str().unwrap().contains("Пользователь 1")));
 
     // Confident speaker event switches token even when assistant profile stays p1.
     plugin.on_event(&json!({
         "type": "dialog.speaker",
         "profile": "p1",
-        "speaker": {"id": "vp001a2b", "name": "Виталий", "confident": true, "score": 0.78}
+        "speaker": {"id": "vp001a2b", "name": "Пользователь 1", "confident": true, "score": 0.78}
     }));
     let _ = plugin.call_tool("ma_playlists", &json!({})).await.unwrap();
     assert_eq!(log.lock().unwrap().last().unwrap().0, "Bearer vit_tok");
@@ -654,7 +654,7 @@ async fn speaker_event_switches_token_and_bind_lists_voiceprint_people() {
     plugin.on_event(&json!({
         "type": "dialog.speaker",
         "profile": "p1",
-        "speaker": {"id": "vp001a2b", "name": "Виталий", "confident": false, "score": 0.50}
+        "speaker": {"id": "vp001a2b", "name": "Пользователь 1", "confident": false, "score": 0.50}
     }));
     let _ = plugin.call_tool("ma_playlists", &json!({})).await.unwrap();
     assert_eq!(log.lock().unwrap().last().unwrap().0, "Bearer shared_tok");
@@ -663,7 +663,7 @@ async fn speaker_event_switches_token_and_bind_lists_voiceprint_people() {
     plugin.on_event(&json!({
         "type": "dialog.speaker",
         "profile": "p1",
-        "speaker": {"id": "vp001a2b", "name": "Виталий", "confident": true, "score": 0.80}
+        "speaker": {"id": "vp001a2b", "name": "Пользователь 1", "confident": true, "score": 0.80}
     }));
     plugin.on_event(&json!({"type": "dialog.ended", "profile": "p1"}));
     assert_eq!(plugin.active_speaker_id(), None);
@@ -762,21 +762,21 @@ fn sendspin_url_derivation_and_validation() {
         "wss://ma.example.org:8443/sendspin"
     );
     assert_eq!(
-        sendspin::derive_sendspin_url("http://192.168.100.5:8095/", "").unwrap(),
-        "ws://192.168.100.5:8095/sendspin"
+        sendspin::derive_sendspin_url("http://192.0.2.10:8095/", "").unwrap(),
+        "ws://192.0.2.10:8095/sendspin"
     );
     assert_eq!(
-        sendspin::derive_sendspin_url("http://192.168.100.5:8095", "wss://custom.example/ws/sendspin")
+        sendspin::derive_sendspin_url("http://192.0.2.10:8095", "wss://custom.example/ws/sendspin")
             .unwrap(),
         "wss://custom.example/ws/sendspin"
     );
     assert_eq!(
-        sendspin::derive_sendspin_url("http://192.168.100.5:8095", "ws://127.0.0.1:9000/sendspin/").unwrap(),
+        sendspin::derive_sendspin_url("http://192.0.2.10:8095", "ws://127.0.0.1:9000/sendspin/").unwrap(),
         "ws://127.0.0.1:9000/sendspin"
     );
-    assert!(sendspin::derive_sendspin_url("http://192.168.100.5:8095", "http://bad/sendspin").is_err());
-    assert!(sendspin::derive_sendspin_url("http://192.168.100.5:8095", "wss://user:pass@host/sendspin").is_err());
-    assert!(sendspin::derive_sendspin_url("http://192.168.100.5:8095", "ws://host/sendspin\nx").is_err());
+    assert!(sendspin::derive_sendspin_url("http://192.0.2.10:8095", "http://bad/sendspin").is_err());
+    assert!(sendspin::derive_sendspin_url("http://192.0.2.10:8095", "wss://user:pass@host/sendspin").is_err());
+    assert!(sendspin::derive_sendspin_url("http://192.0.2.10:8095", "ws://host/sendspin\nx").is_err());
     assert!(sendspin::derive_sendspin_url("ftp://bad.host", "").is_err());
 }
 
@@ -1058,12 +1058,12 @@ async fn resolve_player_when_local_sendspin_selects_sendspin_client_id() {
     let (url2, _log2) = spawn_mock_ma(move |cmd, _args, _auth| {
         let result = match cmd.as_str() {
             "players/all" => json!([{
-                "player_id": "pl765f664b23a0",
+                "player_id": "pl0123456789ab",
                 "provider": "sendspin",
                 "name": format!("YaJarvis ({expected_id_clone})"),
                 "display_name": format!("YaJarvis ({expected_id_clone})"),
                 "available": true,
-                "active_source": "pl765f664b23a0",
+                "active_source": "pl0123456789ab",
                 "device_info": { "identifiers": { "uuid": expected_id_clone } },
                 "legacy_ids": [],
                 "protocols": [{
@@ -1082,8 +1082,8 @@ async fn resolve_player_when_local_sendspin_selects_sendspin_client_id() {
         .resolve_player(&url2, "shared_tok", false, &plugin.current_config(), None)
         .await
         .unwrap();
-    assert_eq!(pid, "pl765f664b23a0");
-    assert_eq!(qid, "pl765f664b23a0");
+    assert_eq!(pid, "pl0123456789ab");
+    assert_eq!(qid, "pl0123456789ab");
 
     // Explicit request with client_id also resolves to the MA opaque player_id.
     let (pid2, qid2) = plugin
@@ -1096,8 +1096,8 @@ async fn resolve_player_when_local_sendspin_selects_sendspin_client_id() {
         )
         .await
         .unwrap();
-    assert_eq!(pid2, "pl765f664b23a0");
-    assert_eq!(qid2, "pl765f664b23a0");
+    assert_eq!(pid2, "pl0123456789ab");
+    assert_eq!(qid2, "pl0123456789ab");
 
     plugin.stop();
     let _ = std::fs::remove_dir_all(&dir);

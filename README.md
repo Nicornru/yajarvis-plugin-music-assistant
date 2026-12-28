@@ -16,7 +16,7 @@
 ## Архитектура
 
 - **Один общий аккаунт Spotify / Яндекс Музыки** подключается в Music Assistant 2.11+.
-- **Раздельные пользователи в MA** (например, `Виталий`, `Алёна`, `Дом`) создаются с персональными Long-Lived Access Token (LLAT).
+- **Раздельные пользователи в MA** (например, `Пользователь 1`, `Пользователь 2`, `Дом`) создаются с персональными Long-Lived Access Token (LLAT).
 - **Прямое воспроизведение** работает по WebSocket (`Sendspin player@v1`, PCM16 LE 48000 Гц стерео) без зависимости от mDNS и проксирования через Home Assistant.
 
 ## Установка
@@ -32,7 +32,7 @@
 | Настройка | Тип | Обяз. | По умолчанию | Описание |
 | --- | --- | --- | --- | --- |
 | `enabled` | `bool` | — | `true` | Включить плагин |
-| `ma_url` | `text` | да | `""` | Адрес Music Assistant (например, `http://192.168.100.5:8095` или `https://ma.example.org`) |
+| `ma_url` | `text` | да | `""` | Адрес Music Assistant (например, `http://192.0.2.10:8095` или `https://ma.example.org`) |
 | `ma_token` | `password` | да | `""` | Общий LLAT Music Assistant (профиль «Дом» / fallback) |
 | `sendspin_enabled` | `bool` | — | `true` | Воспроизводить звук на этой колонке через Sendspin |
 | `sendspin_url` | `text` | — | `""` | Необязательный адрес Sendspin WebSocket (`ws://` / `wss://`); если пусто — вычисляется автоматически как `ws(s)://<хост ma_url>/sendspin` |
@@ -66,7 +66,7 @@ Sendspin **не требует mDNS**. Если колонка и Music Assistan
 
 ### Маппинг `client_id` в MA 2.11+
 
-Плагин сохраняет стабильный `sendspin_client_id` (`yajarvis-<8 hex>`) в `data_dir/state.json`. Music Assistant 2.11+ назначает плееру свой внутренний `player_id` (например, `pl765f664b23a0`), а Sendspin `client_id` хранит в `device_info.identifiers.uuid`, `protocols[].protocol_id` и имени плеера.
+Плагин сохраняет стабильный `sendspin_client_id` (`yajarvis-<8 hex>`) в `data_dir/state.json`. Music Assistant 2.11+ назначает плееру свой внутренний `player_id` (например, `pl0123456789ab`), а Sendspin `client_id` хранит в `device_info.identifiers.uuid`, `protocols[].protocol_id` и имени плеера.
 
 Плагин автоматически сопоставляет `sendspin_client_id` с реальным `player_id`/`queue_id` (проверяя `player_id`, `legacy_ids`, `device_info.identifiers.uuid`, `protocols[].protocol_id` и имя среди провайдера `sendspin`). Если локальный плеер ещё не подключён к MA, возвращается явная ошибка (без случайного запуска музыки на другом плеере).
 
