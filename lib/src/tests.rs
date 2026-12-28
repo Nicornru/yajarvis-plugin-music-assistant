@@ -161,8 +161,371 @@ async fn wave_uses_active_profile_token_and_radio_mode() {
     let calls = log.lock().unwrap();
     assert!(calls.iter().all(|(auth, _, _)| auth == "Bearer vit_secret"));
     let play_call = calls.iter().find(|(_, cmd, _)| cmd == "player_queues/play_media").unwrap();
-    assert_eq!(play_call.2["radio_mode"], true);
-    assert_eq!(play_call.2["media"], json!(["library://track/1"]));
+    assert_eq!(play_call.2["radio_mode"], false);
+    assert_eq!(
+        play_call.2["media"],
+        json!(["radio_playlist://playlist/library://track/1"])
+    );
+}
+
+#[test]
+fn to_radio_playlist_uri_wraps_and_preserves() {
+    assert_eq!(
+        ma::to_radio_playlist_uri("library://track/42").as_deref(),
+        Some("radio_playlist://playlist/library://track/42")
+    );
+    assert_eq!(
+        ma::to_radio_playlist_uri("radio_playlist://playlist/library://track/42").as_deref(),
+        Some("radio_playlist://playlist/library://track/42")
+    );
+    assert_eq!(ma::to_radio_playlist_uri("javascript:alert(1)"), None);
+    assert_eq!(ma::to_radio_playlist_uri(""), None);
+}
+
+#[tokio::test]
+async fn wave_skips_shared_yandex_my_wave_for_personal_user() {
+    let (url, log) = spawn_mock_ma(|cmd, args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([{"player_id": "p_room", "name": "Комната", "available": true}]),
+            "music/playlists/library_items" => json!([
+                {
+                    "item_id": "9",
+                    "name": "My Wave",
+                    "uri": "library://playlist/9",
+                    "provider": "library",
+                    "provider_mappings": [
+                        {"provider_domain": "yandex_music", "provider_instance": "yandex_music--abc", "item_id": "my_wave"}
+                    ]
+                }
+            ]),
+            "music/tracks/library_items" if args.get("favorite") == Some(&json!(true)) => json!({
+                "items": [{"uri": "library://track/55", "name": "Fav", "favorite": true}]
+            }),
+            "player_queues/play_media" => json!({"ok": true}),
+            _ => json!({}),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("shared"));
+    settings.insert("profile_tokens".into(), json!("p_vit=vit_secret"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("wave-skip-ym"));
+
+    // Personal user: must skip shared Yandex My Wave and seed radio_playlist:// from own favorites.
+    plugin.on_event(&json!({"type": "turn", "profile": "p_vit"}));
+    let reply = plugin.call_tool("ma_wave", &json!({})).await.unwrap();
+    assert!(reply.contains("избранному"));
+    {
+        let calls = log.lock().unwrap();
+        let play_call = calls
+            .iter()
+            .rev()
+            .find(|(_, cmd, _)| cmd == "player_queues/play_media")
+            .unwrap();
+        assert_eq!(play_call.2["radio_mode"], false);
+        assert_eq!(
+            play_call.2["media"],
+            json!(["radio_playlist://playlist/library://track/55"])
+        );
+    }
+
+    // Shared fallback profile: still allowed to use the shared Yandex My Wave playlist.
+    plugin.on_event(&json!({"type": "turn", "profile": "p_unknown"}));
+    let reply2 = plugin.call_tool("ma_wave", &json!({})).await.unwrap();
+    assert!(reply2.contains("My Wave"));
+    {
+        let calls = log.lock().unwrap();
+        let play_call = calls
+            .iter()
+            .rev()
+            .find(|(_, cmd, _)| cmd == "player_queues/play_media")
+            .unwrap();
+        assert_eq!(play_call.2["media"], json!(["library://playlist/9"]));
+    }
+}
+
+#[tokio::test]
+async fn like_and_dislike_use_set_item_and_dislike_skips_next() {
+    let (url, log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([{"player_id": "p1", "name": "Кухня", "available": true}]),
+            "player_queues/get_active_queue" => json!({
+                "current_item": {
+                    "media_item": {"uri": "library://track/12", "name": "Трек 12", "media_type": "track", "provider": "library", "item_id": "12"}
+                }
+            }),
+            "music/favorites/set_item" => json!({"ok": true}),
+            "player_queues/next" => json!({"ok": true}),
+            _ => json!({}),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("like-dislike"));
+
+    let like_msg = plugin.call_tool("ma_like", &json!({})).await.unwrap();
+    assert!(like_msg.contains("избранное"));
+    {
+        let calls = log.lock().unwrap();
+        let fav = calls
+            .iter()
+            .rev()
+            .find(|(_, cmd, _)| cmd == "music/favorites/set_item")
+            .unwrap();
+        assert_eq!(fav.2["item"], json!("library://track/12"));
+        assert_eq!(fav.2["favorite"], json!(true));
+    }
+
+    let dislike_msg = plugin.handle_command("ма дизлайк").await.unwrap();
+    assert!(dislike_msg.contains("дизлайк"));
+    assert!(dislike_msg.contains("дальше"));
+    {
+        let calls = log.lock().unwrap();
+        let fav = calls
+            .iter()
+            .rev()
+            .find(|(_, cmd, _)| cmd == "music/favorites/set_item")
+            .unwrap();
+        assert_eq!(fav.2["item"], json!("library://track/12"));
+        assert_eq!(fav.2["favorite"], json!(false));
+        assert!(calls.iter().any(|(_, cmd, _)| cmd == "player_queues/next"));
+    }
+
+    log.lock().unwrap().clear();
+    let no_skip_msg = plugin
+        .call_tool("ma_dislike", &json!({"skip": false}))
+        .await
+        .unwrap();
+    assert!(no_skip_msg.contains("дизлайк"));
+    assert!(!no_skip_msg.contains("дальше"));
+    {
+        let calls = log.lock().unwrap();
+        assert!(!calls.iter().any(|(_, cmd, _)| cmd == "player_queues/next"));
+    }
+}
+
+#[tokio::test]
+async fn music_rpc_radio_and_related_work() {
+    let (url, log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([{"player_id": "p1", "name": "Кухня", "available": true}]),
+            "player_queues/get_active_queue" => json!({
+                "state": "playing",
+                "current_item": {
+                    "media_item": {"uri": "library://track/42", "name": "Трек 42", "media_type": "track", "provider": "library", "item_id": "42"}
+                }
+            }),
+            "player_queues/autoplay" => json!({"ok": true}),
+            "player_queues/play_media" => json!({"ok": true}),
+            _ => json!({}),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("rpc-radio-related"));
+
+    // "radio" toggles queue autoplay via MA 2.11+ player_queues/autoplay.
+    let r = plugin
+        .handle_music_rpc(&json!({"op": "radio", "args": {"on": true}}))
+        .await
+        .unwrap();
+    assert!(r["value"].as_str().unwrap().contains("Включил"));
+    {
+        let calls = log.lock().unwrap();
+        let ap = calls
+            .iter()
+            .find(|(_, cmd, _)| cmd == "player_queues/autoplay")
+            .unwrap();
+        assert_eq!(ap.2["queue_id"], json!("p1"));
+        assert_eq!(ap.2["autoplay_enabled"], json!(true));
+    }
+
+    // "related" starts a dynamic radio_playlist:// mix seeded by the current track.
+    log.lock().unwrap().clear();
+    let rel = plugin
+        .handle_music_rpc(&json!({"op": "related", "args": {"play": true}}))
+        .await
+        .unwrap();
+    assert!(rel["value"].as_str().unwrap().contains("Трек 42"));
+    {
+        let calls = log.lock().unwrap();
+        let pm = calls
+            .iter()
+            .find(|(_, cmd, _)| cmd == "player_queues/play_media")
+            .unwrap();
+        assert_eq!(pm.2["radio_mode"], json!(false));
+        assert_eq!(
+            pm.2["media"],
+            json!(["radio_playlist://playlist/library://track/42"])
+        );
+    }
+}
+
+#[tokio::test]
+async fn music_rpc_snapshot_includes_queue_and_like_state() {
+    let (url, log) = spawn_mock_ma(|cmd, args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([{"player_id": "p1", "name": "Кухня", "available": true}]),
+            "player_queues/get_active_queue" => json!({
+                "queue_id": "q1",
+                "current_index": 2,
+                "state": "playing",
+                "elapsed_time": 12.0,
+                "current_item": {
+                    "queue_item_id": "qi-cur",
+                    "duration": 200.0,
+                    "media_item": {
+                        "uri": "library://track/10",
+                        "name": "Текущий",
+                        "favorite": true,
+                        "artists": [{"name": "Артист 1"}]
+                    }
+                }
+            }),
+            "player_queues/items" => {
+                assert_eq!(args["queue_id"], json!("q1"));
+                assert_eq!(args["offset"], json!(3));
+                json!([
+                    {
+                        "queue_item_id": "qi-1",
+                        "duration": 180.0,
+                        "media_item": {
+                            "uri": "library://track/11",
+                            "name": "Следующий 1",
+                            "artists": [{"name": "Артист 2"}]
+                        }
+                    },
+                    {
+                        "queue_item_id": "qi-2",
+                        "media_item": {
+                            "uri": "library://track/12",
+                            "name": "Следующий 2"
+                        }
+                    }
+                ])
+            }
+            "music/favorites/set_item" => json!({"ok": true}),
+            "player_queues/play_index" => json!({"ok": true}),
+            "player_queues/play_media" => json!({"ok": true}),
+            _ => json!({}),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("rpc-queue-like"));
+
+    let snap = plugin
+        .handle_music_rpc(&json!({"op": "snapshot"}))
+        .await
+        .unwrap();
+    let v = &snap["value"];
+    assert_eq!(v["can_like"], json!(true));
+    assert_eq!(v["liked"], json!(true));
+    assert_eq!(v["liked_ids"], json!(["library://track/10"]));
+    assert_eq!(v["queue"], json!(2));
+    assert_eq!(v["next"][0]["ID"], json!("library://track/11"));
+    assert_eq!(v["next"][0]["Title"], json!("Следующий 1"));
+    assert_eq!(v["next"][0]["Author"], json!("Артист 2"));
+    assert_eq!(v["next"][1]["ID"], json!("library://track/12"));
+
+    // Heart toggle off clears state (favorite: null), not dislike (false).
+    let unlike = plugin
+        .handle_music_rpc(&json!({"op": "like", "args": {"liked": false}}))
+        .await
+        .unwrap();
+    assert_eq!(unlike["liked"], json!(false));
+    {
+        let calls = log.lock().unwrap();
+        let fav = calls
+            .iter()
+            .rev()
+            .find(|(_, cmd, _)| cmd == "music/favorites/set_item")
+            .unwrap();
+        assert_eq!(fav.2["favorite"], Value::Null);
+    }
+
+    // queue_play offsets relative to current_index (2 + 1 + 1 = 4).
+    let _ = plugin
+        .handle_music_rpc(&json!({"op": "queue_play", "args": {"index": 1}}))
+        .await
+        .unwrap();
+    {
+        let calls = log.lock().unwrap();
+        let pi = calls
+            .iter()
+            .rev()
+            .find(|(_, cmd, _)| cmd == "player_queues/play_index")
+            .unwrap();
+        assert_eq!(pi.2["queue_id"], json!("q1"));
+        assert_eq!(pi.2["index"], json!(4));
+    }
+
+    // play_id plays a clicked track URI directly.
+    let _ = plugin
+        .handle_music_rpc(&json!({"op": "play_id", "args": {"query": "library://track/11"}}))
+        .await
+        .unwrap();
+    {
+        let calls = log.lock().unwrap();
+        let pm = calls
+            .iter()
+            .rev()
+            .find(|(_, cmd, _)| cmd == "player_queues/play_media")
+            .unwrap();
+        assert_eq!(pm.2["media"], json!(["library://track/11"]));
+    }
+}
+
+#[tokio::test]
+async fn music_rpc_pause_and_resume_ack_immediately_for_voice() {
+    let (url, _log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "players/all" => json!([{"player_id": "p1", "name": "Кухня", "available": true}]),
+            // Simulate MA transiently still reporting "playing" right after players/cmd/pause.
+            "player_queues/get_active_queue" => json!({
+                "queue_id": "q1",
+                "current_index": 0,
+                "state": "playing",
+                "current_item": {
+                    "media_item": {"uri": "library://track/20", "name": "Песня 20"}
+                }
+            }),
+            "players/cmd/pause" | "players/cmd/play" => json!({"ok": true}),
+            _ => json!({}),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("rpc-pause-ack"));
+
+    let _ = plugin.handle_music_rpc(&json!({"op": "snapshot"})).await.unwrap();
+    let paused = plugin.handle_music_rpc(&json!({"op": "pause"})).await.unwrap();
+    assert_eq!(paused["state"]["playing"], json!(false));
+    assert_eq!(paused["state"]["paused"], json!(true));
+    assert_eq!(paused["state"]["cur"]["ID"], json!("library://track/20"));
+
+    let resumed = plugin.handle_music_rpc(&json!({"op": "resume"})).await.unwrap();
+    assert_eq!(resumed["state"]["playing"], json!(true));
+    assert_eq!(resumed["state"]["paused"], json!(false));
 }
 
 #[tokio::test]
@@ -1303,7 +1666,7 @@ async fn music_rpc_snapshot_wraps_value_and_extracts_track_metadata() {
 fn plugin_json_v0_3_0_manifest_checks() {
     let raw = include_str!("../../plugin.json");
     let manifest: Value = serde_json::from_str(raw).unwrap();
-    assert_eq!(manifest["version"], "0.3.0");
+    assert_eq!(manifest["version"], "0.3.1");
     assert_eq!(manifest["min_core"], "0.11.3");
 
     let provides: Vec<&str> = manifest["provides"]

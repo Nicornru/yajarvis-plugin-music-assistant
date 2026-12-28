@@ -203,6 +203,9 @@ struct QueueTrackInfo {
     pos: f64,
     dur: Option<f64>,
     state: String,
+    liked: bool,
+    queue_id: String,
+    current_index: Option<usize>,
 }
 
 impl QueueTrackInfo {
@@ -454,6 +457,18 @@ impl MusicAssistantPlugin {
                     "type": "object",
                     "properties": {
                         "player_id": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "name": "ma_dislike",
+                "description": "Поставить дизлайк текущему играющему треку в Music Assistant для текущего пользователя и переключить на следующий.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "player_id": { "type": "string" },
+                        "skip": { "type": "boolean", "description": "Переключить на следующий трек (по умолчанию true)." }
                     }
                 }
             }),
@@ -933,6 +948,12 @@ impl MusicAssistantPlugin {
                     Err(e) => e,
                 });
             }
+            "ма дизлайк" | "ма не нравится" | "дизлайк в ма" => {
+                return Some(match self.tool_dislike(&json!({})).await {
+                    Ok(s) => s,
+                    Err(e) => e,
+                });
+            }
             _ => return None,
         };
         Some(match self.tool_control(&json!({"action": action})).await {
@@ -955,12 +976,22 @@ impl MusicAssistantPlugin {
             "state" => Ok(json!({"state": self.music_state_json()})),
             "snapshot" => Ok(self.music_snapshot_json().await),
             "pause" => {
-                let _ = self.tool_control(&json!({"action": "pause"})).await;
+                if self.tool_control(&json!({"action": "pause"})).await.is_ok() {
+                    if let Some(ref mut cur) = *self.last_track.write().unwrap_or_else(|e| e.into_inner()) {
+                        cur.state = "paused".to_owned();
+                    }
+                    return Ok(json!({"state": self.music_state_json_with_hint(false)}));
+                }
                 self.refresh_track_cache().await;
                 Ok(json!({"state": self.music_state_json()}))
             }
             "resume" => {
-                let _ = self.tool_control(&json!({"action": "resume"})).await;
+                if self.tool_control(&json!({"action": "resume"})).await.is_ok() {
+                    if let Some(ref mut cur) = *self.last_track.write().unwrap_or_else(|e| e.into_inner()) {
+                        cur.state = "playing".to_owned();
+                    }
+                    return Ok(json!({"state": self.music_state_json_with_hint(true)}));
+                }
                 self.refresh_track_cache().await;
                 Ok(json!({"state": self.music_state_json()}))
             }
@@ -1007,9 +1038,172 @@ impl MusicAssistantPlugin {
                     Err(e) => Ok(json!({"error": e, "state": self.music_state_json()})),
                 }
             }
+            "play_id" => {
+                let uri = args
+                    .get("id")
+                    .or_else(|| args.get("query"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                if !is_safe_ma_uri(&uri) {
+                    return Ok(json!({"error": "Некорректный URI трека.", "state": self.music_state_json()}));
+                }
+                let (ma_url, token, is_personal, cfg) = self.resolve_auth()?;
+                let (_, queue_id) = self
+                    .resolve_player(
+                        &ma_url,
+                        &token,
+                        is_personal,
+                        &cfg,
+                        args.get("player_id").and_then(Value::as_str),
+                    )
+                    .await?;
+                self.client
+                    .play_media(&ma_url, &token, &queue_id, &[uri], "play", false)
+                    .await
+                    .map_err(|e| map_auth_error(e, is_personal))?;
+                self.refresh_track_cache().await;
+                Ok(json!({"state": self.music_state_json_with_hint(true)}))
+            }
+            "queue_play" => {
+                let rel_idx = args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let (ma_url, token, is_personal, cfg) = self.resolve_auth()?;
+                let (player_id, queue_id) = self
+                    .resolve_player(
+                        &ma_url,
+                        &token,
+                        is_personal,
+                        &cfg,
+                        args.get("player_id").and_then(Value::as_str),
+                    )
+                    .await?;
+                let q = self
+                    .client
+                    .active_queue(&ma_url, &token, &player_id)
+                    .await
+                    .map_err(|e| map_auth_error(e, is_personal))?;
+                let base_idx = q
+                    .get("current_index")
+                    .and_then(Value::as_u64)
+                    .map(|i| i as usize)
+                    .unwrap_or(0);
+                let target_qid = q
+                    .get("queue_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && is_safe_id(s))
+                    .unwrap_or(&queue_id)
+                    .to_owned();
+                self.client
+                    .play_queue_index(&ma_url, &token, &target_qid, base_idx + 1 + rel_idx)
+                    .await
+                    .map_err(|e| map_auth_error(e, is_personal))?;
+                self.refresh_track_cache().await;
+                Ok(json!({"state": self.music_state_json_with_hint(true)}))
+            }
+            "like" => {
+                let desired = args.get("liked").and_then(Value::as_bool).unwrap_or(true);
+                let (ma_url, token, is_personal, cfg) = self.resolve_auth()?;
+                let (player_id, _) = self
+                    .resolve_player(
+                        &ma_url,
+                        &token,
+                        is_personal,
+                        &cfg,
+                        args.get("player_id").and_then(Value::as_str),
+                    )
+                    .await?;
+                let (uri, title, _, _) = self
+                    .current_track(&ma_url, &token, is_personal, &player_id)
+                    .await?;
+                // Heart toggle off clears favorite state (`None`) instead of recording a dislike.
+                let fav_state = if desired { Some(true) } else { None };
+                self.client
+                    .set_favorite(&ma_url, &token, &uri, fav_state)
+                    .await
+                    .map_err(|e| map_auth_error(e, is_personal))?;
+                if let Some(ref mut cur) = *self.last_track.write().unwrap_or_else(|e| e.into_inner()) {
+                    if cur.id == uri {
+                        cur.liked = desired;
+                    }
+                }
+                let reply = if desired {
+                    format!("Добавил «{title}» в избранное.")
+                } else {
+                    format!("Убрал «{title}» из избранного.")
+                };
+                Ok(json!({"value": reply, "liked": desired, "state": self.music_state_json()}))
+            }
+            "dislike" => {
+                let reply = self.tool_dislike(args).await?;
+                self.refresh_track_cache().await;
+                Ok(json!({"value": reply, "state": self.music_state_json()}))
+            }
             "search" => {
                 let res = self.tool_search(args).await?;
                 Ok(json!({"value": {"result": res}, "state": self.music_state_json()}))
+            }
+            "radio" => {
+                let on = args.get("on").and_then(Value::as_bool).unwrap_or(true);
+                let (ma_url, token, is_personal, cfg) = self.resolve_auth()?;
+                let (_, queue_id) = self
+                    .resolve_player(
+                        &ma_url,
+                        &token,
+                        is_personal,
+                        &cfg,
+                        args.get("player_id").and_then(Value::as_str),
+                    )
+                    .await?;
+                self.client
+                    .set_autoplay(&ma_url, &token, &queue_id, on)
+                    .await
+                    .map_err(|e| map_auth_error(e, is_personal))?;
+                let reply = if on {
+                    "Включил автоподбор похожих треков."
+                } else {
+                    "Выключил автоподбор похожих треков."
+                };
+                Ok(json!({"value": reply, "state": self.music_state_json()}))
+            }
+            "related" => {
+                let (ma_url, token, is_personal, cfg) = self.resolve_auth()?;
+                let (player_id, queue_id) = self
+                    .resolve_player(
+                        &ma_url,
+                        &token,
+                        is_personal,
+                        &cfg,
+                        args.get("player_id").and_then(Value::as_str),
+                    )
+                    .await?;
+                let res = match self
+                    .current_track(&ma_url, &token, is_personal, &player_id)
+                    .await
+                {
+                    Ok((uri, title, _, _)) => {
+                        self.client
+                            .play_media(&ma_url, &token, &queue_id, &[uri], "play", true)
+                            .await
+                            .map_err(|e| map_auth_error(e, is_personal))?;
+                        Ok(format!("Включил похожие треки на «{title}»."))
+                    }
+                    Err(_) => {
+                        let mut wave_args = json!({});
+                        if let Some(pid) = args.get("player_id").and_then(Value::as_str) {
+                            wave_args["player_id"] = json!(pid);
+                        }
+                        self.tool_wave(&wave_args).await
+                    }
+                };
+                match res {
+                    Ok(reply) => {
+                        self.refresh_track_cache().await;
+                        let st = self.music_state_json_with_hint(true);
+                        Ok(json!({"state": st, "value": reply}))
+                    }
+                    Err(e) => Ok(json!({"error": e, "state": self.music_state_json()})),
+                }
             }
             _ => Err(format!("Неизвестная операция музыки: {op}")),
         }
@@ -1050,6 +1244,32 @@ impl MusicAssistantPlugin {
         info
     }
 
+    async fn fetch_upcoming_queue(&self, info: Option<&QueueTrackInfo>) -> Vec<Value> {
+        let Some(cur) = info else {
+            return Vec::new();
+        };
+        let Some(cur_idx) = cur.current_index else {
+            return Vec::new();
+        };
+        if cur.queue_id.is_empty() || !is_safe_id(&cur.queue_id) {
+            return Vec::new();
+        }
+        let Ok((ma_url, token, _, _)) = self.resolve_auth() else {
+            return Vec::new();
+        };
+        let Ok(items) = self
+            .client
+            .queue_items(&ma_url, &token, &cur.queue_id, cur_idx + 1, 25)
+            .await
+        else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|it| extract_queue_item_json(&ma_url, it))
+            .collect()
+    }
+
     async fn music_snapshot_json(&self) -> Value {
         let fresh = self.refresh_track_cache().await;
         let info = fresh.or_else(|| {
@@ -1064,6 +1284,16 @@ impl MusicAssistantPlugin {
             Some("idle") => (false, false),
             _ => (self.sendspin.is_playing(), false),
         };
+        let upcoming = if playing || paused {
+            self.fetch_upcoming_queue(info.as_ref()).await
+        } else {
+            Vec::new()
+        };
+        let liked = info.as_ref().is_some_and(|i| i.liked);
+        let liked_ids: Vec<String> = match info.as_ref() {
+            Some(tr) if tr.liked && !tr.id.is_empty() => vec![tr.id.clone()],
+            _ => Vec::new(),
+        };
         let state = build_remote_state(playing, paused, info.as_ref());
         let mut value = json!({
             "source": "music-assistant",
@@ -1073,7 +1303,11 @@ impl MusicAssistantPlugin {
             "paused": paused,
             "can_prev": true,
             "can_next": true,
-            "can_like": false,
+            "can_like": true,
+            "liked": liked,
+            "liked_ids": liked_ids,
+            "queue": upcoming.len(),
+            "next": upcoming,
             "pos": info.as_ref().map(|i| i.pos).unwrap_or(0.0),
             "status": if playing || paused {
                 info.as_ref().map(QueueTrackInfo::status_text).unwrap_or_else(|| "Music Assistant".to_owned())
@@ -1109,6 +1343,7 @@ impl MusicAssistantPlugin {
             "ma_playlist_remove" => self.tool_playlist_remove(args).await,
             "ma_like" => self.tool_like(args).await,
             "ma_unlike" => self.tool_unlike(args).await,
+            "ma_dislike" => self.tool_dislike(args).await,
             "ma_wave" => self.tool_wave(args).await,
             _ => Err(format!("Неизвестный инструмент: {name}")),
         }
@@ -1584,10 +1819,41 @@ impl MusicAssistantPlugin {
             .current_track(&ma_url, &token, is_personal, &player_id)
             .await?;
         self.client
-            .add_favorite(&ma_url, &token, &uri)
+            .set_favorite(&ma_url, &token, &uri, Some(true))
             .await
             .map_err(|e| map_auth_error(e, is_personal))?;
         Ok(format!("Добавил «{title}» в избранное."))
+    }
+
+    async fn tool_dislike(&self, args: &Value) -> Result<String, String> {
+        let (ma_url, token, is_personal, cfg) = self.resolve_auth()?;
+        let (player_id, queue_id) = self
+            .resolve_player(
+                &ma_url,
+                &token,
+                is_personal,
+                &cfg,
+                args.get("player_id").and_then(Value::as_str),
+            )
+            .await?;
+        let (uri, title, _, _) = self
+            .current_track(&ma_url, &token, is_personal, &player_id)
+            .await?;
+        self.client
+            .set_favorite(&ma_url, &token, &uri, Some(false))
+            .await
+            .map_err(|e| map_auth_error(e, is_personal))?;
+        let skip = args.get("skip").and_then(Value::as_bool).unwrap_or(true);
+        if skip
+            && self
+                .client
+                .control(&ma_url, &token, &player_id, &queue_id, "next", None)
+                .await
+                .is_ok()
+        {
+            return Ok(format!("Поставил дизлайк «{title}» и переключил дальше."));
+        }
+        Ok(format!("Поставил дизлайк «{title}»."))
     }
 
     async fn tool_unlike(&self, args: &Value) -> Result<String, String> {
@@ -1627,7 +1893,7 @@ impl MusicAssistantPlugin {
             .await?;
         let _ = player_id;
         let wave_playlist = match self.client.library_playlists(&ma_url, &token, 200).await {
-            Ok(lists) => find_wave_playlist(&lists),
+            Ok(lists) => find_wave_playlist(&lists, is_personal),
             Err(MaError::UserNotPermitted) => {
                 return Err(map_auth_error(MaError::UserNotPermitted, is_personal));
             }
@@ -1760,9 +2026,72 @@ fn is_system_playlist_name(name: &str) -> bool {
     SYSTEM_PLAYLIST_NAMES.iter().any(|s| norm == *s)
 }
 
-fn find_wave_playlist(lists: &[Value]) -> Option<(String, String)> {
+/// Detects the shared Yandex Music virtual "My Wave" playlist (`my_wave` / `user:onyourwave`)
+/// so a recognized personal user doesn't accidentally play the shared account's wave instead
+/// of a dynamic `radio_playlist://` seeded from their own MA favorites.
+fn is_shared_provider_wave(pl: &Value) -> bool {
+    let uri = pl
+        .get("uri")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if uri.starts_with("yandex_music://") {
+        return true;
+    }
+    let provider = pl
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if provider == "yandex_music" || provider.starts_with("yandex_music--") {
+        return true;
+    }
+    let item_id = pl
+        .get("item_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if item_id == "my_wave" {
+        return true;
+    }
+    if let Some(mappings) = pl.get("provider_mappings").and_then(Value::as_array) {
+        let is_yandex_wave = mappings.iter().any(|m| {
+            let dom = m
+                .get("provider_domain")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let mid = m
+                .get("item_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let inst = m
+                .get("provider_instance")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            (dom == "yandex_music" || inst.starts_with("yandex_music")) && mid == "my_wave"
+        });
+        if is_yandex_wave {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_wave_playlist(lists: &[Value], skip_shared_wave: bool) -> Option<(String, String)> {
     for target in WAVE_PLAYLIST_NAMES {
         for pl in lists {
+            if skip_shared_wave && is_shared_provider_wave(pl) {
+                continue;
+            }
             let name = pl
                 .get("name")
                 .and_then(Value::as_str)
@@ -1910,6 +2239,14 @@ fn extract_queue_track_info(ma_url: &str, q: &Value) -> Option<QueueTrackInfo> {
         .trim()
         .to_ascii_lowercase();
     let art = extract_image_url(ma_url, item, media_item);
+    let liked = media_item.get("favorite").and_then(Value::as_bool) == Some(true);
+    let queue_id = q
+        .get("queue_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let current_index = q.get("current_index").and_then(Value::as_u64).map(|i| i as usize);
     Some(QueueTrackInfo {
         id,
         title,
@@ -1918,7 +2255,72 @@ fn extract_queue_track_info(ma_url: &str, q: &Value) -> Option<QueueTrackInfo> {
         pos,
         dur,
         state,
+        liked,
+        queue_id,
+        current_index,
     })
+}
+
+fn extract_queue_item_json(ma_url: &str, item: &Value) -> Option<Value> {
+    if item.is_null() {
+        return None;
+    }
+    let media_item = item.get("media_item").unwrap_or(&Value::Null);
+    let raw_item_name = item.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let media_title = media_item.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let (title, fallback_author) = if !media_title.is_empty() {
+        (media_title.to_owned(), "")
+    } else if let Some((a, t)) = raw_item_name.split_once(" - ") {
+        (t.trim().to_owned(), a.trim())
+    } else {
+        (raw_item_name.to_owned(), "")
+    };
+    if title.is_empty() {
+        return None;
+    }
+    let authors: Vec<&str> = media_item
+        .get("artists")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("name").and_then(Value::as_str).map(str::trim))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let author = if !authors.is_empty() {
+        authors.join(", ")
+    } else {
+        fallback_author.to_owned()
+    };
+    let id = media_item
+        .get("uri")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("queue_item_id").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let dur = item
+        .get("duration")
+        .and_then(Value::as_f64)
+        .or_else(|| media_item.get("duration").and_then(Value::as_f64))
+        .filter(|d| d.is_finite() && *d > 0.0);
+    let art = extract_image_url(ma_url, item, media_item);
+    let mut obj = json!({
+        "ID": id,
+        "Title": title,
+        "Author": author,
+        "source": "music-assistant",
+    });
+    if !art.is_empty() {
+        obj["Art"] = json!(art);
+        obj["Thumb"] = json!(art);
+    }
+    if let Some(d) = dur {
+        obj["Dur"] = json!(d);
+        obj["Duration"] = json!(d);
+    }
+    Some(obj)
 }
 
 fn is_generic_music_query(raw: &str) -> bool {

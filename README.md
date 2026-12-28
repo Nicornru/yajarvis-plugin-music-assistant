@@ -1,6 +1,6 @@
 # Music Assistant для YaJarvis
 
-**Версия: 0.3.0** · `api: 2` · `min_core: 0.11.3` · `category: "media"`
+**Версия: 0.3.1** · `api: 2` · `min_core: 0.11.3` · `category: "media"`
 
 Автономный Rust-плагин для подключения колонок **YaJarvis** к **Music Assistant 2.11+**: поиск и управление музыкой голосом, быстрыми командами, инструментами LLM, через виджет «Плеер» и с прямым воспроизведением звука на самой колонке через **Sendspin WebSocket → `music.pcm` → `aplay`**.
 
@@ -72,7 +72,8 @@ Sendspin **не требует mDNS**. Если колонка и Music Assistan
 
 ## Интеграция с виджетом «Плеер» (`music` RPC)
 
-- `snapshot` возвращает `{"value": {...}, "state": {...}}` с полями трека (`ID`, `Title`, `Author`, `Art`, `Thumb`, `Dur`), обложкой `cover`, позицией `pos`, длительностью `dur` и флагами управления (`can_prev`, `can_next`, `can_like: false`).
+- `snapshot` возвращает `{"value": {...}, "state": {...}}` с полями трека (`ID`, `Title`, `Author`, `Art`, `Thumb`, `Dur`), обложкой `cover`, позицией `pos`, длительностью `dur`, состоянием избранного (`can_like: true`, `liked`, `liked_ids`) и предстоящей очередью из MA (`queue`, `next` из `player_queues/items`).
+- Поддерживаются операции плеера `radio` (`player_queues/autoplay`), `related` (`radio_playlist://playlist/<текущий_трек>`), `queue_play` (`player_queues/play_index`), `play_id`, `like` (`music/favorites/set_item`: `true` / `null`) и `dislike` (`false` + `next`).
 - Для обложки предпочитается публичный URL (`image.path`), иначе формируется прокси-адрес `{ma_url}/imageproxy/{proxy_id}?size=512&fmt=jpg`.
 - `music.state` передаёт валидный объект `Remote` (`active`, `playing`, `paused`, `cur`, `cover`, `pos`, `dur`, `status`).
 - Общие голосовые запросы (`play_music` с `"музыка"`, `"включи музыку"`, `"что-нибудь"`, `"play some music"` и т. п., но **не** пустая строка) автоматически запускают `ma_wave` (`My Wave` / `Infinite Mix (favorites)` или радио по избранному / последним трекам).
@@ -83,11 +84,11 @@ Sendspin **не требует mDNS**. Если колонка и Music Assistan
 
 - `ma_players` — список плееров и текущего трека.
 - `ma_search` — поиск треков, артистов, альбомов, плейлистов и радио.
-- `ma_play` — поиск и запуск (`radio_mode` опционально).
+- `ma_play` — поиск и запуск (`radio_mode: true` разворачивается в нативный `radio_playlist://playlist/<seed-uri>` для MA 2.11+).
 - `ma_control` — `pause`, `resume`, `stop`, `next`, `prev`, `volume_up`, `volume_down`, `volume_set`.
 - `ma_playlists`, `ma_playlist_add`, `ma_playlist_remove` — раздельные плейлисты в библиотеке MA текущего пользователя (пользовательские выводятся раньше системных).
-- `ma_like`, `ma_unlike` — избранное MA текущего пользователя.
-- `ma_wave` — аналог «Моей волны» (`My Wave`, `Infinite Mix (favorites)` либо `radio_mode: true` по избранному / последним трекам).
+- `ma_like`, `ma_unlike`, `ma_dislike` — избранное и дизлайки MA текущего пользователя (`ma_like` / `ma_dislike` используют `music/favorites/set_item` с `favorite: true`/`false`; при дизлайке по умолчанию переключает на следующий трек).
+- `ma_wave` — аналог «Моей волны» (личный плейлист `My Wave` / `Infinite Mix (favorites)` либо `radio_playlist://playlist/<seed-uri>` по избранному / последним трекам; для персональных токенов общий виртуальный плейлист `My Wave` Яндекс Музыки пропускается).
 
 ## Быстрые команды (`commands`)
 
@@ -98,6 +99,7 @@ Sendspin **не требует mDNS**. Если колонка и Music Assistan
 - `ма дальше` / `ма следующий`
 - `ма назад` / `ма предыдущий`
 - `ма лайк`
+- `ма дизлайк` / `ма не нравится` / `дизлайк в ма`
 
 ## Безопасность
 

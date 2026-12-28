@@ -268,8 +268,17 @@ impl AplayProcess {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn stop(mut self) {
-        let _ = self.child.start_kill();
+    async fn stop(mut self) {
+        // Close stdin first so `aplay` exits via EOF and runs `snd_pcm_close()`,
+        // avoiding orphaned/wedged ALSA `dmix` SysV semaphore/shm locks.
+        drop(self.stdin);
+        if tokio::time::timeout(Duration::from_millis(500), self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(200), self.child.wait()).await;
+        }
     }
 }
 
@@ -282,9 +291,9 @@ fn is_safe_alsa_device(dev: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "_:.,=!-".contains(c))
 }
 
-fn stop_aplay(aplay: &mut Option<AplayProcess>) {
+async fn stop_aplay(aplay: &mut Option<AplayProcess>) {
     if let Some(p) = aplay.take() {
-        p.stop();
+        p.stop().await;
     }
 }
 
@@ -306,7 +315,7 @@ async fn write_pcm_to_aplay(
             None => true,
         };
         if needs_restart {
-            stop_aplay(aplay);
+            stop_aplay(aplay).await;
             match AplayProcess::spawn(aplay_path, device.clone()).await {
                 Ok(p) => *aplay = Some(p),
                 Err(e) => {
@@ -316,16 +325,26 @@ async fn write_pcm_to_aplay(
             }
         }
         let Some(p) = aplay.as_mut() else { return };
-        match p.stdin.write_all(pcm).await {
-            Ok(()) => return,
-            Err(e) => {
+        match tokio::time::timeout(Duration::from_secs(2), p.stdin.write_all(pcm)).await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => {
                 if attempt == 0 {
                     eprintln!("music-assistant sendspin: запись в aplay не удалась: {e}");
-                    stop_aplay(aplay);
+                    stop_aplay(aplay).await;
                     continue;
                 }
                 eprintln!("music-assistant sendspin: запись в aplay не удалась после перезапуска: {e}");
-                stop_aplay(aplay);
+                stop_aplay(aplay).await;
+                return;
+            }
+            Err(_) => {
+                if attempt == 0 {
+                    eprintln!("music-assistant sendspin: таймаут записи в aplay (2 с), перезапуск");
+                    stop_aplay(aplay).await;
+                    continue;
+                }
+                eprintln!("music-assistant sendspin: таймаут записи в aplay после перезапуска");
+                stop_aplay(aplay).await;
                 return;
             }
         }
@@ -641,11 +660,11 @@ async fn run_connection(
                                 report_state(true).await;
                             }
                             "stream/clear" => {
-                                stop_aplay(&mut aplay);
+                                stop_aplay(&mut aplay).await;
                                 is_first = true;
                             }
                             "stream/end" => {
-                                stop_aplay(&mut aplay);
+                                stop_aplay(&mut aplay).await;
                                 is_first = true;
                                 was_playing = false;
                                 let _ = host
@@ -738,7 +757,7 @@ async fn run_connection(
                             } else if let Some(dev) = device {
                                 // Ensure device change is applied even if core queued/returned empty pcm.
                                 if aplay.as_ref().is_some_and(|p| p.device != Some(dev.clone())) {
-                                    stop_aplay(&mut aplay);
+                                    stop_aplay(&mut aplay).await;
                                 }
                             }
                         }
@@ -753,7 +772,7 @@ async fn run_connection(
         }
     }
 
-    stop_aplay(&mut aplay);
+    stop_aplay(&mut aplay).await;
     if was_playing || playing.load(Ordering::Relaxed) {
         let _ = host
             .call("music.pcm", json!({"first": true, "pcm": ""}), Duration::from_secs(5))

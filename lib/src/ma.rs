@@ -114,6 +114,20 @@ pub fn is_safe_ma_uri(raw: &str) -> bool {
     s.contains("://")
 }
 
+/// Wraps a seed media URI into an MA 2.11+ dynamic `radio_playlist://playlist/<seed-uri>`.
+/// Already-wrapped `radio_playlist://` URIs are returned as-is.
+pub fn to_radio_playlist_uri(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if !is_safe_ma_uri(s) {
+        return None;
+    }
+    if s.to_ascii_lowercase().starts_with("radio_playlist://") {
+        return Some(s.to_owned());
+    }
+    let wrapped = format!("radio_playlist://playlist/{s}");
+    is_safe_ma_uri(&wrapped).then_some(wrapped)
+}
+
 /// Checks playlist/item IDs against path traversal, whitespace, query/fragment, and control chars.
 pub fn is_safe_id(raw: &str) -> bool {
     let s = raw.trim();
@@ -141,7 +155,7 @@ impl MaClient {
         let http = reqwest::Client::builder()
             .timeout(DEFAULT_TIMEOUT)
             .connect_timeout(Duration::from_secs(4))
-            .user_agent("yajarvis-plugin-music-assistant/0.3.0")
+            .user_agent("yajarvis-plugin-music-assistant/0.3.1")
             .build()
             .expect("reqwest client");
         Self {
@@ -337,13 +351,20 @@ impl MaClient {
         if !is_safe_id(queue_id) {
             return Err(MaError::InvalidInput("Некорректный queue_id.".into()));
         }
-        let safe_uris: Vec<&str> = uris
+        // MA 2.11+ deprecates `radio_mode=true` in favor of `radio_playlist://playlist/<seed>`.
+        let media_uris: Vec<String> = uris
             .iter()
-            .map(|u| u.trim())
-            .filter(|u| is_safe_ma_uri(u))
+            .filter_map(|u| {
+                let s = u.trim();
+                if radio_mode {
+                    to_radio_playlist_uri(s)
+                } else {
+                    is_safe_ma_uri(s).then(|| s.to_owned())
+                }
+            })
             .take(50)
             .collect();
-        if safe_uris.is_empty() {
+        if media_uris.is_empty() {
             return Err(MaError::InvalidInput("Не найдено подходящих URI для воспроизведения.".into()));
         }
         let opt = match option {
@@ -356,9 +377,9 @@ impl MaClient {
             "player_queues/play_media",
             json!({
                 "queue_id": queue_id,
-                "media": safe_uris,
+                "media": media_uris,
                 "option": opt,
-                "radio_mode": radio_mode
+                "radio_mode": false
             }),
             PLAY_TIMEOUT,
         )
@@ -511,6 +532,31 @@ impl MaClient {
         Ok(extract_array(v))
     }
 
+    /// Sets per-user favorite state via MA 2.11+ `music/favorites/set_item`.
+    /// `Some(true)` = like, `Some(false)` = dislike, `None` = clear.
+    pub async fn set_favorite(
+        &self,
+        ma_url: &str,
+        token: &str,
+        uri: &str,
+        favorite: Option<bool>,
+    ) -> Result<Value, MaError> {
+        if !is_safe_ma_uri(uri) {
+            return Err(MaError::InvalidInput("Некорректный URI трека для избранного.".into()));
+        }
+        let fav_val = match favorite {
+            Some(b) => json!(b),
+            None => Value::Null,
+        };
+        self.call(
+            ma_url,
+            token,
+            "music/favorites/set_item",
+            json!({"item": uri.trim(), "favorite": fav_val}),
+        )
+        .await
+    }
+
     pub async fn add_favorite(&self, ma_url: &str, token: &str, uri: &str) -> Result<Value, MaError> {
         if !is_safe_ma_uri(uri) {
             return Err(MaError::InvalidInput("Некорректный URI трека для избранного.".into()));
@@ -543,6 +589,71 @@ impl MaClient {
             token,
             "music/favorites/remove_item",
             json!({"media_type": mt, "library_item_id": library_item_id}),
+        )
+        .await
+    }
+
+    pub async fn queue_items(
+        &self,
+        ma_url: &str,
+        token: &str,
+        queue_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Value>, MaError> {
+        if !is_safe_id(queue_id) {
+            return Err(MaError::InvalidInput("Некорректный queue_id.".into()));
+        }
+        let v = self
+            .call(
+                ma_url,
+                token,
+                "player_queues/items",
+                json!({
+                    "queue_id": queue_id,
+                    "offset": offset,
+                    "limit": limit.clamp(1, 50)
+                }),
+            )
+            .await?;
+        Ok(extract_array(v))
+    }
+
+    pub async fn play_queue_index(
+        &self,
+        ma_url: &str,
+        token: &str,
+        queue_id: &str,
+        index: usize,
+    ) -> Result<Value, MaError> {
+        if !is_safe_id(queue_id) {
+            return Err(MaError::InvalidInput("Некорректный queue_id.".into()));
+        }
+        self.call(
+            ma_url,
+            token,
+            "player_queues/play_index",
+            json!({"queue_id": queue_id, "index": index}),
+        )
+        .await
+    }
+
+    /// Enables or disables MA 2.11+ Autoplay on a queue (`player_queues/autoplay`).
+    pub async fn set_autoplay(
+        &self,
+        ma_url: &str,
+        token: &str,
+        queue_id: &str,
+        enabled: bool,
+    ) -> Result<Value, MaError> {
+        if !is_safe_id(queue_id) {
+            return Err(MaError::InvalidInput("Некорректный queue_id.".into()));
+        }
+        self.call(
+            ma_url,
+            token,
+            "player_queues/autoplay",
+            json!({"queue_id": queue_id, "autoplay_enabled": enabled}),
         )
         .await
     }

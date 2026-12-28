@@ -1,7 +1,7 @@
 {
   "id": "music-assistant",
   "name": "Music Assistant",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Управление Music Assistant 2.11+: плееры, поиск, плейлисты библиотеки MA, избранное, радио-волна по профилю голоса и прямое воспроизведение звука на колонку через Sendspin.",
   "author": "xpoh697",
   "homepage": "https://github.com/xpoh697/yajarvis-plugin-music-assistant",
