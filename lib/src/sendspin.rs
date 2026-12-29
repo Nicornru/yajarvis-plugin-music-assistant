@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -29,7 +29,7 @@ pub const AUDIO_CHUNK_HEADER_LEN: usize = 9;
 const SAMPLE_RATE_HZ: u32 = 48_000;
 const CHANNELS: u16 = 2;
 const BIT_DEPTH: u16 = 16;
-const BUFFER_CAPACITY: u64 = 1_048_576;
+const BUFFER_CAPACITY: u64 = 192_000;
 const DEFAULT_PATH: &str = "/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const RECONNECT_MIN: Duration = Duration::from_secs(2);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
@@ -377,6 +377,7 @@ pub struct SendspinWorker {
     sink_mode: AudioSinkMode,
     volume_gain: Arc<AtomicU32>,
     playing: Arc<AtomicBool>,
+    flush_notify: Arc<Notify>,
     state_builder: Arc<Mutex<StateBuilder>>,
     handle: Mutex<Option<WorkerHandle>>,
     desired: Mutex<Option<(String, String, String)>>, // (url, client_id, name)
@@ -393,6 +394,7 @@ impl SendspinWorker {
             sink_mode,
             volume_gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             playing: Arc::new(AtomicBool::new(false)),
+            flush_notify: Arc::new(Notify::new()),
             state_builder: Arc::new(Mutex::new(Arc::new(default_state_payload))),
             handle: Mutex::new(None),
             desired: Mutex::new(None),
@@ -414,6 +416,12 @@ impl SendspinWorker {
 
     pub fn is_playing(&self) -> bool {
         self.playing.load(Ordering::Relaxed)
+    }
+
+    /// Immediately stops the current `aplay` buffer and resets `music.pcm`
+    /// (used for optimistic flush on `prev`, `next`, and `stop`).
+    pub fn flush(&self) {
+        self.flush_notify.notify_one();
     }
 
     /// Enables/reconfigures or stops the background worker.
@@ -443,6 +451,7 @@ impl SendspinWorker {
         let sink_mode = self.sink_mode.clone();
         let volume_gain = self.volume_gain.clone();
         let playing = self.playing.clone();
+        let flush_notify = self.flush_notify.clone();
         let state_builder = self.state_builder.clone();
         rt.spawn(async move {
             run_supervisor(
@@ -453,6 +462,7 @@ impl SendspinWorker {
                 sink_mode,
                 volume_gain,
                 playing,
+                flush_notify,
                 state_builder,
                 cancel_rx,
             )
@@ -493,6 +503,7 @@ async fn run_supervisor(
     sink_mode: AudioSinkMode,
     volume_gain: Arc<AtomicU32>,
     playing: Arc<AtomicBool>,
+    flush_notify: Arc<Notify>,
     state_builder: Arc<Mutex<StateBuilder>>,
     mut cancel: watch::Receiver<bool>,
 ) {
@@ -509,6 +520,7 @@ async fn run_supervisor(
             &sink_mode,
             &volume_gain,
             &playing,
+            &flush_notify,
             &state_builder,
             &mut cancel,
         )
@@ -537,6 +549,7 @@ async fn run_connection(
     sink_mode: &AudioSinkMode,
     volume_gain: &AtomicU32,
     playing: &AtomicBool,
+    flush_notify: &Notify,
     state_builder: &Mutex<StateBuilder>,
     cancel: &mut watch::Receiver<bool>,
 ) -> bool {
@@ -634,6 +647,13 @@ async fn run_connection(
                 let _ = r;
                 break;
             }
+            _ = flush_notify.notified() => {
+                stop_aplay(&mut aplay).await;
+                is_first = true;
+                let _ = host
+                    .call("music.pcm", json!({"first": true, "pcm": ""}), Duration::from_secs(5))
+                    .await;
+            }
             _ = tick.tick() => {
                 let msg = json!({
                     "type": "client/time",
@@ -662,6 +682,9 @@ async fn run_connection(
                             "stream/clear" => {
                                 stop_aplay(&mut aplay).await;
                                 is_first = true;
+                                let _ = host
+                                    .call("music.pcm", json!({"first": true, "pcm": ""}), Duration::from_secs(5))
+                                    .await;
                             }
                             "stream/end" => {
                                 stop_aplay(&mut aplay).await;

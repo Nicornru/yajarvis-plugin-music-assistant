@@ -155,7 +155,7 @@ impl MaClient {
         let http = reqwest::Client::builder()
             .timeout(DEFAULT_TIMEOUT)
             .connect_timeout(Duration::from_secs(4))
-            .user_agent("yajarvis-plugin-music-assistant/0.3.3")
+            .user_agent("yajarvis-plugin-music-assistant/0.3.4")
             .build()
             .expect("reqwest client");
         Self {

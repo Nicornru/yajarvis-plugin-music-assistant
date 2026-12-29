@@ -1246,7 +1246,7 @@ async fn sendspin_mock_ws_hello_stream_chunks_and_end() {
             serde_json::from_str(first.into_text().unwrap().as_str()).unwrap();
         assert_eq!(first_json["type"], "client/hello");
         assert_eq!(first_json["payload"]["supported_roles"], json!(["player@v1"]));
-        assert_eq!(first_json["payload"]["player@v1_support"]["buffer_capacity"], 1048576);
+        assert_eq!(first_json["payload"]["player@v1_support"]["buffer_capacity"], 192000);
         *hello_seen_c.lock().unwrap() = true;
 
         // Send server/hello
@@ -1690,7 +1690,7 @@ async fn music_rpc_snapshot_wraps_value_and_extracts_track_metadata() {
 fn plugin_json_v0_3_0_manifest_checks() {
     let raw = include_str!("../../plugin.json");
     let manifest: Value = serde_json::from_str(raw).unwrap();
-    assert_eq!(manifest["version"], "0.3.3");
+    assert_eq!(manifest["version"], "0.3.4");
     assert_eq!(manifest["min_core"], "0.11.9");
     assert_eq!(manifest["types"], json!(["music"]));
 

@@ -1714,6 +1714,9 @@ impl MusicAssistantPlugin {
                 args.get("player_id").and_then(Value::as_str),
             )
             .await?;
+        if matches!(action, "prev" | "previous" | "next" | "stop") {
+            self.sendspin.flush();
+        }
         self.client
             .control(&ma_url, &token, &player_id, &queue_id, action, volume)
             .await
