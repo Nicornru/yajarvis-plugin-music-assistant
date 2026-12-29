@@ -1106,6 +1106,41 @@ impl MusicAssistantPlugin {
                 self.refresh_track_cache().await;
                 Ok(json!({"state": self.music_state_json_with_hint(true)}))
             }
+            "unqueue" => {
+                let rel_idx = args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let (ma_url, token, is_personal, cfg) = self.resolve_auth()?;
+                let (player_id, queue_id) = self
+                    .resolve_player(
+                        &ma_url,
+                        &token,
+                        is_personal,
+                        &cfg,
+                        args.get("player_id").and_then(Value::as_str),
+                    )
+                    .await?;
+                let q = self
+                    .client
+                    .active_queue(&ma_url, &token, &player_id)
+                    .await
+                    .map_err(|e| map_auth_error(e, is_personal))?;
+                let base_idx = q
+                    .get("current_index")
+                    .and_then(Value::as_u64)
+                    .map(|i| i as usize)
+                    .unwrap_or(0);
+                let target_qid = q
+                    .get("queue_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && is_safe_id(s))
+                    .unwrap_or(&queue_id)
+                    .to_owned();
+                self.client
+                    .delete_queue_item(&ma_url, &token, &target_qid, base_idx + 1 + rel_idx)
+                    .await
+                    .map_err(|e| map_auth_error(e, is_personal))?;
+                self.refresh_track_cache().await;
+                Ok(json!({"state": self.music_state_json()}))
+            }
             "like" => {
                 let desired = args.get("liked").and_then(Value::as_bool).unwrap_or(true);
                 let (ma_url, token, is_personal, cfg) = self.resolve_auth()?;
@@ -1309,6 +1344,7 @@ impl MusicAssistantPlugin {
             "can_prev": true,
             "can_next": true,
             "can_like": true,
+            "can_reorder": true,
             "liked": liked,
             "liked_ids": liked_ids,
             "queue": upcoming.len(),

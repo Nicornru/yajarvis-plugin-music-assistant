@@ -714,7 +714,15 @@ async fn run_connection(
                         }
                         let usable = &pcm_raw[..aligned_len];
                         for chunk in usable.chunks(MAX_PCM_CHUNK_RAW) {
-                            let encoded = B64.encode(chunk);
+                            // Apply volume/ducking gain BEFORE `music.pcm` so the YaJarvis core
+                            // feeds the exact playback level into `jarvis-vqe`'s AEC reference socket.
+                            let mut scaled = chunk.to_vec();
+                            let host_gain = f32::from_bits(volume_gain.load(Ordering::Relaxed));
+                            let gain = effective_gain(host_gain, volume, muted);
+                            if (gain - 1.0).abs() > 0.001 {
+                                scale_pcm16_le(&mut scaled, gain);
+                            }
+                            let encoded = B64.encode(&scaled);
                             debug_assert!(encoded.len() <= MAX_PCM_BASE64_CHARS);
                             let first = is_first;
                             is_first = false;
@@ -736,23 +744,18 @@ async fn run_connection(
                                         Some(b64) if !b64.is_empty() => match B64.decode(b64) {
                                             Ok(decoded) if !decoded.is_empty() => (Some(decoded), device),
                                             Ok(_) => (None, device),
-                                            Err(_) => (Some(chunk.to_vec()), device),
+                                            Err(_) => (Some(scaled.clone()), device),
                                         },
                                         Some(_) => (None, device),
-                                        None => (Some(chunk.to_vec()), device),
+                                        None => (Some(scaled.clone()), device),
                                     }
                                 }
                                 Err(e) => {
                                     eprintln!("music-assistant sendspin: music.pcm error: {e}");
-                                    (Some(chunk.to_vec()), None)
+                                    (Some(scaled.clone()), None)
                                 }
                             };
-                            if let Some(mut out) = pcm_to_play {
-                                let host_gain = f32::from_bits(volume_gain.load(Ordering::Relaxed));
-                                let gain = effective_gain(host_gain, volume, muted);
-                                if (gain - 1.0).abs() > 0.001 {
-                                    scale_pcm16_le(&mut out, gain);
-                                }
+                            if let Some(out) = pcm_to_play {
                                 write_pcm_to_aplay(&mut aplay, sink_mode, device, &out).await;
                             } else if let Some(dev) = device {
                                 // Ensure device change is applied even if core queued/returned empty pcm.

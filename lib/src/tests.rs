@@ -423,6 +423,7 @@ async fn music_rpc_snapshot_includes_queue_and_like_state() {
             }
             "music/favorites/set_item" => json!({"ok": true}),
             "player_queues/play_index" => json!({"ok": true}),
+            "player_queues/delete_item" => json!({"ok": true}),
             "player_queues/play_media" => json!({"ok": true}),
             _ => json!({}),
         };
@@ -441,6 +442,7 @@ async fn music_rpc_snapshot_includes_queue_and_like_state() {
         .unwrap();
     let v = &snap["value"];
     assert_eq!(v["can_like"], json!(true));
+    assert_eq!(v["can_reorder"], json!(true));
     assert_eq!(v["liked"], json!(true));
     assert_eq!(v["liked_ids"], json!(["library://track/10"]));
     assert_eq!(v["queue"], json!(2));
@@ -479,6 +481,22 @@ async fn music_rpc_snapshot_includes_queue_and_like_state() {
             .unwrap();
         assert_eq!(pi.2["queue_id"], json!("q1"));
         assert_eq!(pi.2["index"], json!(4));
+    }
+
+    // unqueue removes relative index from the queue via player_queues/delete_item (2 + 1 + 0 = 3).
+    let _ = plugin
+        .handle_music_rpc(&json!({"op": "unqueue", "args": {"index": 0}}))
+        .await
+        .unwrap();
+    {
+        let calls = log.lock().unwrap();
+        let di = calls
+            .iter()
+            .rev()
+            .find(|(_, cmd, _)| cmd == "player_queues/delete_item")
+            .unwrap();
+        assert_eq!(di.2["queue_id"], json!("q1"));
+        assert_eq!(di.2["item_id_or_index"], json!(3));
     }
 
     // play_id plays a clicked track URI directly.
@@ -1672,8 +1690,9 @@ async fn music_rpc_snapshot_wraps_value_and_extracts_track_metadata() {
 fn plugin_json_v0_3_0_manifest_checks() {
     let raw = include_str!("../../plugin.json");
     let manifest: Value = serde_json::from_str(raw).unwrap();
-    assert_eq!(manifest["version"], "0.3.1");
-    assert_eq!(manifest["min_core"], "0.11.3");
+    assert_eq!(manifest["version"], "0.3.2");
+    assert_eq!(manifest["min_core"], "0.11.9");
+    assert_eq!(manifest["types"], json!(["music"]));
 
     let provides: Vec<&str> = manifest["provides"]
         .as_array()

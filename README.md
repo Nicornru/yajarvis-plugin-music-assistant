@@ -1,15 +1,20 @@
 # Music Assistant для YaJarvis
 
-**Версия: 0.3.1** · `api: 2` · `min_core: 0.11.3` · `category: "media"`
+**Версия: 0.3.2** · `api: 2` · `min_core: 0.11.9` · `category: "media"` · `types: ["music"]`
 
-Автономный Rust-плагин для подключения колонок **YaJarvis** к **Music Assistant 2.11+**: поиск и управление музыкой голосом, быстрыми командами, инструментами LLM, через виджет «Плеер» и с прямым воспроизведением звука на самой колонке через **Sendspin WebSocket → `music.pcm` → `aplay`**.
+Плагин для подключения колонок **YaJarvis** к **Music Assistant 2.11+** с поддержкой разных пользователей на основании распознавания голоса: колонка узнаёт, кто говорит, и автоматически переключается на его аккаунт — со своими лайками, дизлайками, плейлистами и персональной волной. Включает управление очередью («Дальше», переключение, удаление), «Похожие», быстрые команды и прямой вывод звука на саму колонку через **Sendspin WebSocket → `music.pcm` → `aplay`**.
+
+[![release](https://img.shields.io/github/v/release/xpoh697/yajarvis-plugin-music-assistant?color=23232e&labelColor=14141b&style=flat-square)](https://github.com/xpoh697/yajarvis-plugin-music-assistant/releases/latest)
+[![build](https://img.shields.io/github/actions/workflow/status/xpoh697/yajarvis-plugin-music-assistant/release.yml?label=build&color=23232e&labelColor=14141b&style=flat-square)](https://github.com/xpoh697/yajarvis-plugin-music-assistant/actions)
+[![license](https://img.shields.io/badge/license-MIT-23232e?color=23232e&labelColor=14141b&style=flat-square)](LICENSE)
 
 | Поле манифеста | Значение |
 | --- | --- |
 | `id` | `music-assistant` |
 | `kind` | `rust` (`api: 2`) |
-| `min_core` | `0.11.3` |
+| `min_core` | `0.11.9` |
 | `category` | `media` |
+| `types` | `["music"]` |
 | `provides` | `tools`, `commands`, `events`, `music` |
 | `permissions` | `tools`, `commands`, `events`, `music.pcm` |
 
@@ -51,8 +56,7 @@
 
 Привязка токенов MA выполняется к **пользователям биометрии** из `voiceprints.json` (читаются только `id` и `name`, эмбеддинги голоса сразу отбрасываются), а **не** к ассистентам-персонам.
 
-- Для автоматического переключения LLAT при одном общем ассистенте требуется патч ядра YaJarvis, отправляющий событие `dialog.speaker` с полем `speaker: SpeakerMatch | null` (см. форк [`xpoh697/YaJarvis`](https://github.com/xpoh697/YaJarvis), ветки `fix/bio-auto-profile-default-wake` и `custom/stxlvn-0.11.8.1`).
-- На непатченном ядре остаётся fallback по `ev.profile` (ID ассистента) и общему `ma_token`.
+- В **YaJarvis `0.11.9+`** ядро уже штатно отправляет событие `dialog.speaker` с полем `speaker: SpeakerMatch | null`, поэтому переключение LLAT по голосу работает из коробки.
 - При `confident: false`, `speaker: null` или `dialog.ended` активный говорящий сбрасывается на общий `ma_token`.
 - При `401`/`403` от персонального токена **тихого отката на общий токен нет** — возвращается явная ошибка.
 
@@ -72,8 +76,9 @@ Sendspin **не требует mDNS**. Если колонка и Music Assistan
 
 ## Интеграция с виджетом «Плеер» (`music` RPC)
 
-- `snapshot` возвращает `{"value": {...}, "state": {...}}` с полями трека (`ID`, `Title`, `Author`, `Art`, `Thumb`, `Dur`), обложкой `cover`, позицией `pos`, длительностью `dur`, состоянием избранного (`can_like: true`, `liked`, `liked_ids`) и предстоящей очередью из MA (`queue`, `next` из `player_queues/items`).
-- Поддерживаются операции плеера `radio` (`player_queues/autoplay`), `related` (`radio_playlist://playlist/<текущий_трек>`), `queue_play` (`player_queues/play_index`), `play_id`, `like` (`music/favorites/set_item`: `true` / `null`) и `dislike` (`false` + `next`).
+- `snapshot` возвращает `{"value": {...}, "state": {...}}` с полями трека (`ID`, `Title`, `Author`, `Art`, `Thumb`, `Dur`), обложкой `cover`, позицией `pos`, длительностью `dur`, состоянием избранного (`can_like: true`, `liked`, `liked_ids`), признаком `can_reorder: true` и предстоящей очередью из MA (`queue`, `next` из `player_queues/items`).
+- Поддерживаются операции плеера `radio` (`player_queues/autoplay`), `related` (`radio_playlist://playlist/<текущий_трек>`), `queue_play` (`player_queues/play_index`), `unqueue` (`player_queues/delete_item`), `play_id`, `like` (`music/favorites/set_item`: `true` / `null`) и `dislike` (`false` + `next`).
+- Перед отправкой в `music.pcm` применяется коэффициент громкости/приглушения, чтобы `jarvis-vqe` получал точный опорный сигнал AEC.
 - Для обложки предпочитается публичный URL (`image.path`), иначе формируется прокси-адрес `{ma_url}/imageproxy/{proxy_id}?size=512&fmt=jpg`.
 - `music.state` передаёт валидный объект `Remote` (`active`, `playing`, `paused`, `cur`, `cover`, `pos`, `dur`, `status`).
 - Общие голосовые запросы (`play_music` с `"музыка"`, `"включи музыку"`, `"что-нибудь"`, `"play some music"` и т. п., но **не** пустая строка) автоматически запускают `ma_wave` (`My Wave` / `Infinite Mix (favorites)` или радио по избранному / последним трекам).

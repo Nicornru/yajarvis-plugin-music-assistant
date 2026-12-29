@@ -155,7 +155,7 @@ impl MaClient {
         let http = reqwest::Client::builder()
             .timeout(DEFAULT_TIMEOUT)
             .connect_timeout(Duration::from_secs(4))
-            .user_agent("yajarvis-plugin-music-assistant/0.3.1")
+            .user_agent("yajarvis-plugin-music-assistant/0.3.2")
             .build()
             .expect("reqwest client");
         Self {
@@ -634,6 +634,25 @@ impl MaClient {
             token,
             "player_queues/play_index",
             json!({"queue_id": queue_id, "index": index}),
+        )
+        .await
+    }
+
+    pub async fn delete_queue_item(
+        &self,
+        ma_url: &str,
+        token: &str,
+        queue_id: &str,
+        index: usize,
+    ) -> Result<Value, MaError> {
+        if !is_safe_id(queue_id) {
+            return Err(MaError::InvalidInput("Некорректный queue_id.".into()));
+        }
+        self.call(
+            ma_url,
+            token,
+            "player_queues/delete_item",
+            json!({"queue_id": queue_id, "item_id_or_index": index}),
         )
         .await
     }
