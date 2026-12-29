@@ -280,7 +280,10 @@ impl MusicAssistantPlugin {
             let cache = last_track.clone();
             sendspin.set_state_builder(Arc::new(move |playing_now| {
                 let info = cache.read().unwrap_or_else(|e| e.into_inner()).clone();
-                build_remote_state(playing_now, false, info.as_ref())
+                // Preserve paused state when Sendspin sends `stream/end` after a pause
+                // so YaJarvis core's `resume_if_voice_paused()` keeps `st.active && st.paused`.
+                let paused = !playing_now && info.as_ref().is_some_and(|i| i.state == "paused");
+                build_remote_state(playing_now, paused, info.as_ref())
             }));
         }
         let plugin = Self {
